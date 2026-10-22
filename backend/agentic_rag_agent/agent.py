@@ -1,3 +1,5 @@
+from typing import Any
+
 from google.adk.agents import Agent
 from google.genai import types as genai_types
 
@@ -14,10 +16,10 @@ def inspect_embedding_space() -> dict:
     return RAG_STORE.space_tool()
 
 
-def build_agent(retrieval_tool=retrieve_relevant_context) -> Agent:
+def build_agent(retrieval_tool=retrieve_relevant_context, *, model: Any = None) -> Agent:
     return Agent(
         name="multimodal_agentic_rag_agent",
-        model="gemini-3-flash-preview",
+        model="gemini-3-flash-preview" if model is None else model,
         description="Agentic RAG coordinator for a multimodal Gemini Embedding 2 workspace.",
         instruction="""
 You are the Google ADK coordinator for a multimodal agentic RAG workspace.

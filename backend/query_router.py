@@ -24,11 +24,14 @@ import json
 import os
 import re
 import threading
+import time
 from typing import Any
 
 from google import genai
 from google.genai import types
 
+from failover import FailoverCancelled, FailoverDeadlineExceeded, GeminiTextFailover
+from groq_client import GroqClientWrapper, MIN_TIMEOUT_SECONDS
 from reranker import RERANK_CANDIDATE_K
 
 ROUTER_MODEL = os.getenv("ROUTER_MODEL", "gemini-3-flash-preview")
@@ -215,10 +218,14 @@ class QueryRouter:
         *,
         model: str | None = None,
         timeout: float | None = None,
+        groq_client: GroqClientWrapper | None = None,
     ) -> None:
         self.model = model or ROUTER_MODEL
         self.timeout = timeout if timeout is not None else ROUTER_TIMEOUT_SECONDS
         api_key = os.getenv("GOOGLE_API_KEY", "")
+        self._credential_context = f"injected-client:{id(client)}" if client is not None else f"api-key:{api_key}"
+        self._failover = GeminiTextFailover(groq_client=groq_client)
+        self._generation_context = threading.local()
         if client is not None:
             self.client = client
         elif api_key:
@@ -231,7 +238,9 @@ class QueryRouter:
 
     @property
     def available(self) -> bool:
-        return self.client is not None
+        return self.client is not None or (
+            self._failover.groq.enabled and self._failover.groq.available
+        )
 
     def classify(self, query: str) -> dict[str, Any]:
         """Classify `query` into a strategy; never raises, never blocks a query.
@@ -304,39 +313,81 @@ class QueryRouter:
         return {**default, **validated}
 
     def _generate_with_timeout(self, prompt: str) -> str:
-        """Run the Gemini call with a hard wall-clock timeout.
+        """Run text generation within one hard stage timeout.
 
-        A daemon worker thread enforces the timeout; the client is additionally
-        created with an SDK-level HttpOptions timeout so a real request cannot
-        hang indefinitely in the background after we give up on it.
+        Thread-local deadline/cancellation state keeps the one-argument
+        _client_generate boundary compatible with mocks and isolates concurrent
+        calls. Expired workers cannot dispatch retries or another provider.
         """
-        if self.client is None:
+        if not self.available:
             raise RuntimeError("No Gemini client configured for routing.")
         result: dict[str, Any] = {}
+        deadline = time.monotonic() + self.timeout
+        cancel_event = threading.Event()
 
         def run() -> None:
+            self._generation_context.deadline = deadline
+            self._generation_context.cancel_event = cancel_event
             try:
                 result["value"] = self._client_generate(prompt)
             except Exception as exc:  # noqa: BLE001 - surfaced to the caller
                 result["error"] = exc
+            finally:
+                del self._generation_context.deadline
+                del self._generation_context.cancel_event
 
         worker = threading.Thread(target=run, name="router-generate", daemon=True)
         worker.start()
-        worker.join(self.timeout)
-        if worker.is_alive():
+        worker.join(max(0, deadline - time.monotonic()))
+        if worker.is_alive() or time.monotonic() >= deadline:
+            cancel_event.set()
             raise RouterTimeoutError(f"Router request exceeded {self.timeout}s timeout.")
         if "error" in result:
+            if isinstance(result["error"], (FailoverDeadlineExceeded, FailoverCancelled)):
+                raise RouterTimeoutError(f"Router request exceeded {self.timeout}s timeout.") from result["error"]
             raise result["error"]
         return result["value"]
 
     def _client_generate(self, prompt: str) -> str:
-        response = self.client.models.generate_content(
-            model=self.model,
-            contents=[prompt],
-            config=types.GenerateContentConfig(
-                temperature=0.0,
-                response_mime_type="application/json",
-                response_schema=RESPONSE_SCHEMA,
-            ),
+        deadline = getattr(self._generation_context, "deadline", time.monotonic() + self.timeout)
+        cancel_event = getattr(self._generation_context, "cancel_event", None)
+
+        def remaining_time() -> float:
+            if cancel_event is not None and cancel_event.is_set():
+                raise FailoverCancelled("Routing cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise FailoverDeadlineExceeded("Routing deadline exceeded")
+            return remaining
+
+        groq_options = {"json_mode": True, "schema": RESPONSE_SCHEMA, "temperature": 0.0}
+        if self.client is None:
+            if not self.available:
+                raise RuntimeError("No Gemini client configured for routing.")
+            remaining = remaining_time()
+            if remaining < MIN_TIMEOUT_SECONDS:
+                raise FailoverDeadlineExceeded("Insufficient routing time for Groq")
+            return self._failover.groq.generate(prompt, timeout=remaining, stage="router", **groq_options)
+
+        def gemini_generate(*, timeout: float) -> str:
+            response = self.client.models.generate_content(
+                model=self.model,
+                contents=[prompt],
+                config=types.GenerateContentConfig(
+                    temperature=0.0,
+                    response_mime_type="application/json",
+                    response_schema=RESPONSE_SCHEMA,
+                    http_options=types.HttpOptions(
+                        timeout=max(1, int(min(timeout, remaining_time()) * 1000)),
+                        retry_options=types.HttpRetryOptions(attempts=1),
+                    ),
+                ),
+            )
+            return _extract_response_text(response).strip()
+
+        return self._failover.generate_text(
+            gemini_generate, prompt=prompt, model=self.model,
+            credential_context=self._credential_context, timeout=self.timeout,
+            deadline=deadline, cancel_event=cancel_event, stage="router",
+            groq_options=groq_options,
         )
-        return _extract_response_text(response).strip()

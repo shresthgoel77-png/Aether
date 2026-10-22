@@ -82,7 +82,7 @@ export function PipelinePanel({
             {rerankFallback
               ? `Reranking fallback used — ordered by similarity. ${rerankReason || ""}`.trim()
               : reranked
-                ? "Gemini reranking selected the final evidence."
+                ? "Reranking selected the final evidence."
                 : "Reranking state unknown for this answer."}
           </p>
         </div>

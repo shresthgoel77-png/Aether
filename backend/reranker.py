@@ -17,10 +17,14 @@ import json
 import os
 import re
 import threading
+import time
 from typing import Any
 
 from google import genai
 from google.genai import types
+
+from failover import FailoverCancelled, FailoverDeadlineExceeded, GeminiTextFailover
+from groq_client import GroqClientWrapper, MIN_TIMEOUT_SECONDS
 
 RERANK_MODEL = os.getenv("RERANK_MODEL", "gemini-3-flash-preview")
 RERANK_CANDIDATE_K = int(os.getenv("RERANK_CANDIDATE_K", "12"))
@@ -221,10 +225,14 @@ class GeminiReranker:
         *,
         model: str | None = None,
         timeout: float | None = None,
+        groq_client: GroqClientWrapper | None = None,
     ) -> None:
         self.model = model or RERANK_MODEL
         self.timeout = timeout if timeout is not None else RERANK_TIMEOUT_SECONDS
         api_key = os.getenv("GOOGLE_API_KEY", "")
+        self._credential_context = f"injected-client:{id(client)}" if client is not None else f"api-key:{api_key}"
+        self._failover = GeminiTextFailover(groq_client=groq_client)
+        self._generation_context = threading.local()
         if client is not None:
             self.client = client
         elif api_key:
@@ -237,7 +245,9 @@ class GeminiReranker:
 
     @property
     def available(self) -> bool:
-        return self.client is not None
+        return self.client is not None or (
+            self._failover.groq.enabled and self._failover.groq.available
+        )
 
     def score_candidates(self, query: str, candidates: list[dict[str, Any]]) -> dict[str, Any]:
         """Call Gemini, validate its structured output, and return usable scores.
@@ -310,39 +320,81 @@ class GeminiReranker:
         return {"scores": scores, "errors": errors}
 
     def _generate_with_timeout(self, prompt: str) -> str:
-        """Run the Gemini call with a hard wall-clock timeout.
+        """Run text generation within one hard stage timeout.
 
-        A daemon worker thread enforces the timeout; the client is additionally
-        created with an SDK-level HttpOptions timeout so a real request cannot
-        hang indefinitely in the background after we give up on it.
+        Thread-local deadline/cancellation state keeps the one-argument
+        _client_generate boundary compatible with mocks and isolates concurrent
+        calls. Expired workers cannot dispatch retries or another provider.
         """
-        if self.client is None:
+        if not self.available:
             raise RuntimeError("No Gemini client configured for reranking.")
         result: dict[str, Any] = {}
+        deadline = time.monotonic() + self.timeout
+        cancel_event = threading.Event()
 
         def run() -> None:
+            self._generation_context.deadline = deadline
+            self._generation_context.cancel_event = cancel_event
             try:
                 result["value"] = self._client_generate(prompt)
             except Exception as exc:  # noqa: BLE001 - surfaced to the caller
                 result["error"] = exc
+            finally:
+                del self._generation_context.deadline
+                del self._generation_context.cancel_event
 
         worker = threading.Thread(target=run, name="rerank-generate", daemon=True)
         worker.start()
-        worker.join(self.timeout)
-        if worker.is_alive():
+        worker.join(max(0, deadline - time.monotonic()))
+        if worker.is_alive() or time.monotonic() >= deadline:
+            cancel_event.set()
             raise RerankTimeoutError(f"Reranking request exceeded {self.timeout}s timeout.")
         if "error" in result:
+            if isinstance(result["error"], (FailoverDeadlineExceeded, FailoverCancelled)):
+                raise RerankTimeoutError(f"Reranking request exceeded {self.timeout}s timeout.") from result["error"]
             raise result["error"]
         return result["value"]
 
     def _client_generate(self, prompt: str) -> str:
-        response = self.client.models.generate_content(
-            model=self.model,
-            contents=[prompt],
-            config=types.GenerateContentConfig(
-                temperature=0.1,
-                response_mime_type="application/json",
-                response_schema=RESPONSE_SCHEMA,
-            ),
+        deadline = getattr(self._generation_context, "deadline", time.monotonic() + self.timeout)
+        cancel_event = getattr(self._generation_context, "cancel_event", None)
+
+        def remaining_time() -> float:
+            if cancel_event is not None and cancel_event.is_set():
+                raise FailoverCancelled("Reranking cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise FailoverDeadlineExceeded("Reranking deadline exceeded")
+            return remaining
+
+        groq_options = {"json_mode": True, "schema": RESPONSE_SCHEMA, "temperature": 0.1}
+        if self.client is None:
+            if not self.available:
+                raise RuntimeError("No Gemini client configured for reranking.")
+            remaining = remaining_time()
+            if remaining < MIN_TIMEOUT_SECONDS:
+                raise FailoverDeadlineExceeded("Insufficient reranking time for Groq")
+            return self._failover.groq.generate(prompt, timeout=remaining, stage="reranker", **groq_options)
+
+        def gemini_generate(*, timeout: float) -> str:
+            response = self.client.models.generate_content(
+                model=self.model,
+                contents=[prompt],
+                config=types.GenerateContentConfig(
+                    temperature=0.1,
+                    response_mime_type="application/json",
+                    response_schema=RESPONSE_SCHEMA,
+                    http_options=types.HttpOptions(
+                        timeout=max(1, int(min(timeout, remaining_time()) * 1000)),
+                        retry_options=types.HttpRetryOptions(attempts=1),
+                    ),
+                ),
+            )
+            return _extract_response_text(response).strip()
+
+        return self._failover.generate_text(
+            gemini_generate, prompt=prompt, model=self.model,
+            credential_context=self._credential_context, timeout=self.timeout,
+            deadline=deadline, cancel_event=cancel_event, stage="reranker",
+            groq_options=groq_options,
         )
-        return _extract_response_text(response).strip()

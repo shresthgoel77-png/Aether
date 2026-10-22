@@ -1,0 +1,6 @@
+# Optional tool-loop tier only. Install with: pip install -r backend/requirements-groq-adk.txt
+# Verified with ADK/GenAI 2.9.2/2.24.0 and 2.12.0/2.32.0; OpenTelemetry 1.42.1.
+# Include base constraints so optional installation cannot relax the OTel pins.
+-r requirements.txt
+# ADK's LiteLlm connector requires >=1.84; pin the version checked for this tier.
+litellm==1.84.0

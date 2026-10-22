@@ -6,6 +6,7 @@ python-multipart>=0.0.7
 beautifulsoup4>=4.12.0
 httpx>=0.27.0
 chromadb>=1.5.9,<1.6.0
+groq>=0.18.0
 # Pinned so tensorflow/openai-style otel constraints do not clash with google-adk (requires <=1.42.1).
 opentelemetry-api==1.42.1
 opentelemetry-sdk==1.42.1

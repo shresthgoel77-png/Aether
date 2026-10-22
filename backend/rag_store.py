@@ -2,17 +2,36 @@ import hashlib
 import json
 import math
 import os
+import random
 import re
 import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from google import genai
 from google.genai import types
+
+try:
+    from .failover import (
+        FailoverDeadlineExceeded,
+        RetryPolicy,
+        is_transient_error,
+        retry_after_seconds,
+        status_code,
+    )
+except ImportError:
+    from failover import (
+        FailoverDeadlineExceeded,
+        RetryPolicy,
+        is_transient_error,
+        retry_after_seconds,
+        status_code,
+    )
 
 
 EMBED_MODEL = "gemini-embedding-2"
@@ -22,6 +41,8 @@ CHUNK_OVERLAP = 35
 INLINE_MEDIA_LIMIT_BYTES = 18 * 1024 * 1024
 FILE_API_POLL_SECONDS = 2
 FILE_API_MAX_WAIT_SECONDS = 90
+DEFAULT_EMBEDDING_REQUEST_TIMEOUT = 10.0
+DEFAULT_EMBEDDING_TOTAL_DEADLINE = 30.0
 
 CHROMA_COLLECTION = "rag_chunks"
 DEFAULT_CHROMA_DIR = Path(__file__).resolve().parent / "chroma_db"
@@ -111,6 +132,22 @@ def _orthogonalize(vector: list[float], components: list[list[float]]) -> list[f
     return adjusted
 
 
+def _is_quota_error(exc: BaseException) -> bool:
+    code = status_code(exc)
+    if code == 429:
+        return True
+    if getattr(exc, "status", None) == "RESOURCE_EXHAUSTED":
+        return True
+    message = str(exc)
+    return bool(
+        re.search(
+            r"\b(rate limit exceeded|too many requests|resource_exhausted|quota exceeded|exceeded.*quota)\b",
+            message,
+            re.I,
+        )
+    )
+
+
 class MultimodalRagStore:
     def __init__(self, dimensions: int = DEFAULT_DIMENSIONS):
         self.dimensions = dimensions
@@ -121,6 +158,17 @@ class MultimodalRagStore:
         self.events: list[dict[str, Any]] = []
         self._lock = threading.RLock()
         self.embedding_provider = "gemini-embedding-2"
+        self.retry_policy = RetryPolicy.from_env()
+        self.embedding_request_timeout = float(
+            os.getenv("GEMINI_EMBEDDING_REQUEST_TIMEOUT", str(DEFAULT_EMBEDDING_REQUEST_TIMEOUT))
+        )
+        self.embedding_total_deadline = float(
+            os.getenv("GEMINI_EMBEDDING_TOTAL_DEADLINE", str(DEFAULT_EMBEDDING_TOTAL_DEADLINE))
+        )
+        self._clock: Callable[[], float] = time.monotonic
+        self._wall_time: Callable[[], float] = time.time
+        self._sleep: Callable[[float], None] = time.sleep
+        self._random: Callable[[], float] = random.random
 
         self.persist_directory = os.getenv("CHROMA_PERSIST_DIRECTORY", str(DEFAULT_CHROMA_DIR))
         self.chroma_error: str | None = None
@@ -248,18 +296,96 @@ class MultimodalRagStore:
             raise RuntimeError("GOOGLE_API_KEY is required for Gemini Embedding 2.")
         return self.client
 
-    def _embed_text(self, text: str, task_prefix: str) -> list[float]:
+    def _embed_content_with_retry(
+        self,
+        client: genai.Client,
+        contents: list[Any],
+        *,
+        timeout: float | None = None,
+        deadline: float | None = None,
+    ) -> list[float]:
+        total_deadline = timeout if timeout is not None else self.embedding_total_deadline
+        end_time = deadline if deadline is not None else (self._clock() + total_deadline)
+
+        last_error: BaseException | None = None
+        for attempt in range(self.retry_policy.attempts):
+            now = self._clock()
+            remaining_total = end_time - now
+            if remaining_total <= 0:
+                raise FailoverDeadlineExceeded(
+                    f"Embedding request exceeded total retry deadline of {total_deadline}s"
+                )
+
+            attempt_timeout = min(self.embedding_request_timeout, remaining_total)
+            if attempt_timeout <= 0:
+                raise FailoverDeadlineExceeded("Embedding request deadline expired before dispatch")
+
+            timeout_ms = max(1, int(attempt_timeout * 1000))
+            http_options = getattr(types, "HttpOptions", None)
+            if http_options is not None:
+                config = types.EmbedContentConfig(
+                    output_dimensionality=self.dimensions,
+                    http_options=http_options(timeout=timeout_ms),
+                )
+            else:
+                config = types.EmbedContentConfig(
+                    output_dimensionality=self.dimensions,
+                )
+
+            try:
+                result = client.models.embed_content(
+                    model=EMBED_MODEL,
+                    contents=contents,
+                    config=config,
+                )
+                if not result or not getattr(result, "embeddings", None):
+                    raise ValueError("Gemini returned an empty embedding response.")
+                return result.embeddings[0].values
+            except Exception as exc:
+                last_error = exc
+                if not is_transient_error(exc):
+                    raise
+
+                if attempt + 1 >= self.retry_policy.attempts:
+                    raise
+
+                ceiling = min(60.0, self.retry_policy.base_ms / 1000.0 * (2 ** min(attempt, 30)))
+                delay = ceiling * (0.5 + 0.5 * self._random())
+                ra = retry_after_seconds(exc, wall_time=self._wall_time)
+                if ra is not None and ra > 0:
+                    delay = max(delay, ra)
+
+                now = self._clock()
+                if delay >= (end_time - now):
+                    raise
+
+                self._sleep(delay)
+
+        if last_error is not None:
+            raise last_error
+        raise FailoverDeadlineExceeded("Embedding request could not be completed within deadline")
+
+    def _embed_text(
+        self,
+        text: str,
+        task_prefix: str,
+        *,
+        timeout: float | None = None,
+        deadline: float | None = None,
+    ) -> list[float]:
         content = f"{task_prefix}: {text}"
         client = self._require_client()
+        return self._embed_content_with_retry(client, [content], timeout=timeout, deadline=deadline)
 
-        result = client.models.embed_content(
-            model=EMBED_MODEL,
-            contents=[content],
-            config=types.EmbedContentConfig(output_dimensionality=self.dimensions),
-        )
-        return result.embeddings[0].values
-
-    def _embed_uploaded_file(self, data: bytes, mime_type: str, title: str) -> list[float]:
+    def _embed_uploaded_file(
+        self,
+        data: bytes,
+        mime_type: str,
+        title: str,
+        *,
+        timeout: float | None = None,
+        deadline: float | None = None,
+    ) -> list[float]:
         client = self._require_client()
         suffix = Path(title).suffix or self._suffix_from_mime(mime_type)
         uploaded = None
@@ -285,12 +411,7 @@ class MultimodalRagStore:
                 raise ValueError(f"Gemini could not process this media file. File state: {state_name}.")
 
             part = types.Part.from_uri(file_uri=uploaded.uri, mime_type=mime_type)
-            result = client.models.embed_content(
-                model=EMBED_MODEL,
-                contents=[part],
-                config=types.EmbedContentConfig(output_dimensionality=self.dimensions),
-            )
-            return result.embeddings[0].values
+            return self._embed_content_with_retry(client, [part], timeout=timeout, deadline=deadline)
         finally:
             uploaded_name = getattr(uploaded, "name", None)
             if uploaded_name:
@@ -299,7 +420,16 @@ class MultimodalRagStore:
                 except Exception as exc:
                     self._emit("file_cleanup_failed", {"name": uploaded_name, "error": str(exc)})
 
-    def _embed_file(self, data: bytes, mime_type: str, title: str, notes: str) -> tuple[list[float], str]:
+    def _embed_file(
+        self,
+        data: bytes,
+        mime_type: str,
+        title: str,
+        notes: str,
+        *,
+        timeout: float | None = None,
+        deadline: float | None = None,
+    ) -> tuple[list[float], str]:
         client = self._require_client()
 
         use_file_api = (
@@ -308,19 +438,17 @@ class MultimodalRagStore:
             or mime_type.startswith("audio/")
         )
         if use_file_api:
-            return self._embed_uploaded_file(data, mime_type, title), "gemini-file-api"
+            return self._embed_uploaded_file(data, mime_type, title, timeout=timeout, deadline=deadline), "gemini-file-api"
 
         part = types.Part.from_bytes(data=data, mime_type=mime_type)
         try:
-            result = client.models.embed_content(
-                model=EMBED_MODEL,
-                contents=[part],
-                config=types.EmbedContentConfig(output_dimensionality=self.dimensions),
-            )
-            return result.embeddings[0].values, "gemini-inline"
-        except Exception:
+            values = self._embed_content_with_retry(client, [part], timeout=timeout, deadline=deadline)
+            return values, "gemini-inline"
+        except Exception as exc:
+            if _is_quota_error(exc) or isinstance(exc, (FailoverDeadlineExceeded, TimeoutError)):
+                raise
             if mime_type.startswith(("video/", "audio/")) or mime_type == "application/pdf":
-                return self._embed_uploaded_file(data, mime_type, title), "gemini-file-api"
+                return self._embed_uploaded_file(data, mime_type, title, timeout=timeout, deadline=deadline), "gemini-file-api"
             raise
 
     def _validate_vector(self, vector: list[float]) -> None:
