@@ -214,16 +214,17 @@ p {
   height: 100%;
   display: flex;
   flex-direction: column;
-  gap: 16px;
   overflow: hidden;
 }
 
 .left-rail {
   grid-area: left;
+  gap: 0;
 }
 
 .right-rail {
   grid-area: right;
+  gap: 16px;
   overflow-y: auto;
   padding-right: 4px;
   scrollbar-color: var(--hairline-strong) transparent;
@@ -245,8 +246,6 @@ p {
   padding: 16px;
 }
 
-.source-panel,
-.source-list,
 .qa-panel,
 .trace-panel,
 .citations-panel {
@@ -255,9 +254,113 @@ p {
 
 .source-list {
   flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 150px;
+  overflow: hidden;
+  padding: 8px 8px 4px;
 }
 
-.source-list,
+.source-list-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 0 2px;
+  scrollbar-color: var(--hairline-strong) transparent;
+  scrollbar-width: thin;
+}
+
+.source-panel {
+  flex: 0 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 150px;
+  max-height: calc(100% - 164px);
+  overflow: hidden;
+}
+
+.source-panel.collapsed {
+  flex: 0 0 auto !important;
+  height: auto !important;
+  min-height: auto !important;
+  max-height: none !important;
+  margin-top: 14px;
+}
+
+.source-panel.collapsed .panel-heading {
+  margin-bottom: 0;
+}
+
+.source-panel-heading {
+  flex: 0 0 auto;
+}
+
+.panel-heading-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.source-panel-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-right: 2px;
+  scrollbar-color: var(--hairline-strong) transparent;
+  scrollbar-width: thin;
+}
+
+.source-panel-body[hidden] {
+  display: none !important;
+}
+
+.sidebar-resizer {
+  flex: 0 0 14px;
+  height: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: row-resize;
+  user-select: none;
+  touch-action: none;
+  position: relative;
+  margin: 1px 0;
+  border-radius: 4px;
+  transition: background-color 0.15s ease;
+  outline: none;
+}
+
+.sidebar-resizer[hidden] {
+  display: none !important;
+}
+
+.sidebar-resizer:hover,
+.sidebar-resizer.dragging {
+  background: rgba(59, 130, 246, 0.08);
+}
+
+.sidebar-resizer:focus-visible {
+  box-shadow: 0 0 0 2px var(--primary);
+}
+
+.resizer-handle-bar {
+  width: 38px;
+  height: 4px;
+  border-radius: 9999px;
+  background: var(--hairline-strong);
+  transition: background-color 0.15s ease, width 0.15s ease;
+  pointer-events: none;
+}
+
+.sidebar-resizer:hover .resizer-handle-bar,
+.sidebar-resizer.dragging .resizer-handle-bar {
+  background: var(--primary);
+  width: 52px;
+}
+
 .answer-panel {
   min-height: 0;
   overflow: auto;
@@ -265,10 +368,6 @@ p {
 
 .citations-panel {
   overflow: visible;
-}
-
-.source-list {
-  padding: 8px;
 }
 
 .panel-heading {
@@ -463,6 +562,8 @@ textarea:focus {
   font-size: 14px;
   font-weight: 600;
   line-height: 1.4;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .source-summary {
@@ -474,10 +575,12 @@ textarea:focus {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+  overflow-wrap: anywhere;
 }
 
 .source-meta {
   width: fit-content;
+  max-width: 100%;
   margin-top: 7px;
   border: 1px solid var(--hairline);
   border-radius: 9999px;
@@ -487,6 +590,9 @@ textarea:focus {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 10px;
   line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .source-actions {
@@ -516,7 +622,9 @@ textarea:focus {
 }
 
 .source-list-heading {
-  padding: 6px 8px 0;
+  flex: 0 0 auto;
+  padding: 6px 8px 8px;
+  margin-bottom: 0;
 }
 
 .qa-panel {
@@ -1081,6 +1189,34 @@ textarea:focus {
   .right-rail {
     height: auto;
     overflow: visible;
+  }
+
+  .left-rail {
+    gap: 16px;
+  }
+
+  .sidebar-resizer {
+    display: none !important;
+  }
+
+  .source-list {
+    flex: 0 0 auto !important;
+    height: auto !important;
+    max-height: 400px;
+    min-height: 160px;
+  }
+
+  .source-panel {
+    flex: 0 0 auto !important;
+    height: auto !important;
+    max-height: none !important;
+    min-height: auto !important;
+    margin-top: 0;
+  }
+
+  .source-panel-body {
+    max-height: none !important;
+    overflow-y: visible !important;
   }
 
   .space-stage {

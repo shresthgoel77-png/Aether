@@ -13,6 +13,8 @@ import {
   Sparkles,
   Upload,
   Video,
+  ChevronDown,
+  ChevronUp,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { API } from "./lib/api";
@@ -60,7 +62,97 @@ export default function App() {
   const [qaError, setQaError] = useState("");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [activeView, setActiveView] = useState<"workspace" | "sources" | "evaluation">("workspace");
+  const [sourceListHeight, setSourceListHeight] = useState<number | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const [isAddSourceCollapsed, setIsAddSourceCollapsed] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const railRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    const handleWindowResize = () => {
+      const rail = railRef.current;
+      if (!rail) return;
+      const rect = rail.getBoundingClientRect();
+      const resizerH = 14;
+      const minSourceH = 140;
+      const minAddH = 140;
+      const maxSourceH = Math.max(minSourceH, rect.height - minAddH - resizerH);
+
+      setSourceListHeight((prev) => {
+        if (prev === null) return null;
+        if (prev > maxSourceH) return maxSourceH;
+        if (prev < minSourceH) return minSourceH;
+        return prev;
+      });
+    };
+
+    window.addEventListener("resize", handleWindowResize);
+    return () => window.removeEventListener("resize", handleWindowResize);
+  }, []);
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (isAddSourceCollapsed) return;
+    if (e.button !== 0) return;
+    e.preventDefault();
+    setIsDragging(true);
+
+    const onPointerMove = (moveEvent: PointerEvent) => {
+      const rail = railRef.current;
+      if (!rail) return;
+      const rect = rail.getBoundingClientRect();
+      const availableHeight = rect.height;
+      const resizerH = 14;
+      const minSourceH = 140;
+      const minAddH = 140;
+
+      const maxSourceH = Math.max(minSourceH, availableHeight - minAddH - resizerH);
+      const rawH = moveEvent.clientY - rect.top - resizerH / 2;
+      const clampedH = Math.round(Math.max(minSourceH, Math.min(rawH, maxSourceH)));
+      setSourceListHeight(clampedH);
+    };
+
+    const onPointerUp = () => {
+      setIsDragging(false);
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+    };
+
+    document.body.style.cursor = "row-resize";
+    document.body.style.userSelect = "none";
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerUp);
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (isAddSourceCollapsed) return;
+    const rail = railRef.current;
+    if (!rail) return;
+    const rect = rail.getBoundingClientRect();
+    const resizerH = 14;
+    const minSourceH = 140;
+    const minAddH = 140;
+    const maxSourceH = Math.max(minSourceH, rect.height - minAddH - resizerH);
+    const currentH = sourceListHeight ?? (rect.height - resizerH) / 2;
+    const step = 20;
+
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setSourceListHeight(Math.round(Math.max(minSourceH, Math.min(currentH - step, maxSourceH))));
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setSourceListHeight(Math.round(Math.max(minSourceH, Math.min(currentH + step, maxSourceH))));
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      setSourceListHeight(minSourceH);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      setSourceListHeight(maxSourceH);
+    }
+  };
 
   const points = useMemo(() => space?.points ?? [], [space]);
   const sourceCount = space?.sources.length ?? 0;
@@ -255,91 +347,161 @@ export default function App() {
       </header>
 
       <section className="workspace">
-        <aside className="left-rail">
-          <section className="panel source-list">
+        <aside className="left-rail" ref={railRef}>
+          <section
+            className="panel source-list"
+            style={
+              !isAddSourceCollapsed && sourceListHeight !== null
+                ? { height: `${sourceListHeight}px`, flex: "0 0 auto" }
+                : undefined
+            }
+          >
             <div className="panel-heading source-list-heading">
               <div>
                 <h2>Indexed sources</h2>
                 <p>Remove sources when they should leave the vector space.</p>
               </div>
             </div>
-            {space?.sources.map((source) => (
-              <SourceRow
-                source={source}
-                key={source.id}
-                isRemoving={removingSourceId === source.id}
-                onRemove={removeSource}
-              />
-            ))}
+            <div className="source-list-scroll">
+              {space?.sources.map((source) => (
+                <SourceRow
+                  source={source}
+                  key={source.id}
+                  isRemoving={removingSourceId === source.id}
+                  onRemove={removeSource}
+                />
+              ))}
+            </div>
           </section>
 
-          <section className="panel source-panel">
-            <div className="panel-heading">
-              <div>
+          <div
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="Resize panels"
+            tabIndex={isAddSourceCollapsed ? -1 : 0}
+            hidden={isAddSourceCollapsed}
+            className={`sidebar-resizer ${isDragging ? "dragging" : ""}`}
+            onPointerDown={handlePointerDown}
+            onKeyDown={handleKeyDown}
+            onDoubleClick={() => setSourceListHeight(null)}
+            title="Drag vertically to resize. Double-click to reset."
+          >
+            <div className="resizer-handle-bar" />
+          </div>
+
+          <section
+            className={`panel source-panel ${isAddSourceCollapsed ? "collapsed" : ""}`}
+            style={
+              !isAddSourceCollapsed && sourceListHeight !== null
+                ? { flex: "1 1 0", height: "auto", maxHeight: "none" }
+                : undefined
+            }
+          >
+            <div className="panel-heading source-panel-heading">
+              <div
+                className="source-panel-heading-info"
+                onClick={() => setIsAddSourceCollapsed((prev) => !prev)}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    setIsAddSourceCollapsed((prev) => !prev);
+                  }
+                }}
+                aria-expanded={!isAddSourceCollapsed}
+                aria-controls="add-source-content"
+                style={{ cursor: "pointer", userSelect: "none", flex: 1 }}
+              >
                 <h2>Add source</h2>
                 <p>Embed new evidence into the shared vector space.</p>
               </div>
-              <button className="icon-button" onClick={refreshSpace} aria-label="Refresh embedding space">
-                <Activity size={16} />
-              </button>
-            </div>
-
-            <div className="tabs" role="tablist">
-              <button className={tab === "text" ? "active" : ""} onClick={() => setTab("text")}><FileText size={14} /> Text</button>
-              <button className={tab === "url" ? "active" : ""} onClick={() => setTab("url")}><Link size={14} /> URL</button>
-              <button className={tab === "file" ? "active" : ""} onClick={() => setTab("file")}><Upload size={14} /> File</button>
-            </div>
-
-            <label className="field-label">Title</label>
-            <input value={title} onChange={(event) => setTitle(event.target.value)} aria-label="Source title" />
-
-            {tab === "text" && (
-              <>
-                <label className="field-label">Source text</label>
-                <textarea value={text} onChange={(event) => setText(event.target.value)} aria-label="Source text" />
-              </>
-            )}
-
-            {tab === "url" && (
-              <>
-                <label className="field-label">URL</label>
-                <input value={url} onChange={(event) => setUrl(event.target.value)} aria-label="URL source" />
-              </>
-            )}
-
-            {tab === "file" && (
-              <>
-                <label className="field-label">File</label>
-                <input
-                  ref={fileRef}
-                  type="file"
-                  accept=".txt,.md,.pdf,image/*,audio/*,video/*"
-                  onChange={(event) => {
-                    const file = event.target.files?.[0] ?? null;
-                    setSelectedFile(file);
-                    if (file && title === "Gemini Embedding 2 field note") setTitle(file.name);
-                  }}
-                />
-                {selectedFile && (
-                  <div className="file-preview">
-                    <Video size={15} />
-                    <span>{selectedFile.name}</span>
-                    <strong>{selectedFile.type || "file"} · {formatBytes(selectedFile.size)}</strong>
-                  </div>
-                )}
-                <label className="field-label">Notes</label>
-                <textarea value={notes} onChange={(event) => setNotes(event.target.value)} aria-label="File notes" />
-              </>
-            )}
-
-            <button className="primary-button" onClick={addSource} disabled={isAddingSource}>
-              {isAddingSource ? <Loader2 className="spin" size={16} /> : <Plus size={16} />} Add source
-            </button>
-            {(sourceStatus || sourceError) && (
-              <div className={`inline-status ${sourceError ? "error" : "success"}`} role="status">
-                {sourceError || sourceStatus}
+              <div className="panel-heading-actions">
+                <button
+                  type="button"
+                  className="icon-button"
+                  onClick={refreshSpace}
+                  aria-label="Refresh embedding space"
+                  title="Refresh embedding space"
+                >
+                  <Activity size={16} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-button collapse-toggle"
+                  onClick={() => setIsAddSourceCollapsed((prev) => !prev)}
+                  aria-expanded={!isAddSourceCollapsed}
+                  aria-controls="add-source-content"
+                  aria-label={isAddSourceCollapsed ? "Expand Add source" : "Collapse Add source"}
+                  title={isAddSourceCollapsed ? "Expand Add source" : "Collapse Add source"}
+                >
+                  {isAddSourceCollapsed ? <ChevronDown size={16} /> : <ChevronUp size={16} />}
+                </button>
               </div>
-            )}
+            </div>
+
+            <div
+              id="add-source-content"
+              className="source-panel-body"
+              hidden={isAddSourceCollapsed}
+            >
+              <div className="tabs" role="tablist">
+                <button className={tab === "text" ? "active" : ""} onClick={() => setTab("text")}><FileText size={14} /> Text</button>
+                <button className={tab === "url" ? "active" : ""} onClick={() => setTab("url")}><Link size={14} /> URL</button>
+                <button className={tab === "file" ? "active" : ""} onClick={() => setTab("file")}><Upload size={14} /> File</button>
+              </div>
+
+              <label className="field-label">Title</label>
+              <input value={title} onChange={(event) => setTitle(event.target.value)} aria-label="Source title" />
+
+              {tab === "text" && (
+                <>
+                  <label className="field-label">Source text</label>
+                  <textarea value={text} onChange={(event) => setText(event.target.value)} aria-label="Source text" />
+                </>
+              )}
+
+              {tab === "url" && (
+                <>
+                  <label className="field-label">URL</label>
+                  <input value={url} onChange={(event) => setUrl(event.target.value)} aria-label="URL source" />
+                </>
+              )}
+
+              {tab === "file" && (
+                <>
+                  <label className="field-label">File</label>
+                  <input
+                    ref={fileRef}
+                    type="file"
+                    accept=".txt,.md,.pdf,image/*,audio/*,video/*"
+                    onChange={(event) => {
+                      const file = event.target.files?.[0] ?? null;
+                      setSelectedFile(file);
+                      if (file && title === "Gemini Embedding 2 field note") setTitle(file.name);
+                    }}
+                  />
+                  {selectedFile && (
+                    <div className="file-preview">
+                      <Video size={15} />
+                      <span title={selectedFile.name}>{selectedFile.name}</span>
+                      <strong>{selectedFile.type || "file"} · {formatBytes(selectedFile.size)}</strong>
+                    </div>
+                  )}
+                  <label className="field-label">Notes</label>
+                  <textarea value={notes} onChange={(event) => setNotes(event.target.value)} aria-label="File notes" />
+                </>
+              )}
+
+              <button className="primary-button" onClick={addSource} disabled={isAddingSource}>
+                {isAddingSource ? <Loader2 className="spin" size={16} /> : <Plus size={16} />} Add source
+              </button>
+              {(sourceStatus || sourceError) && (
+                <div className={`inline-status ${sourceError ? "error" : "success"}`} role="status">
+                  {sourceError || sourceStatus}
+                </div>
+              )}
+            </div>
           </section>
         </aside>
 
