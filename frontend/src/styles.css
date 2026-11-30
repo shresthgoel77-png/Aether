@@ -696,20 +696,20 @@ textarea:focus {
   padding: 10px;
 }
 
-.trace-row:nth-child(1) span {
+.trace-row:nth-child(1) > span {
   background: var(--thinking);
 }
 
-.trace-row:nth-child(2) span {
+.trace-row:nth-child(2) > span {
   background: var(--read);
 }
 
-.trace-row:nth-child(3) span {
+.trace-row:nth-child(3) > span {
   background: var(--done);
   color: var(--on-primary);
 }
 
-.trace-row span {
+.trace-row > span {
   display: inline-flex;
   width: fit-content;
   border-radius: 9999px;
