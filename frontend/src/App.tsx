@@ -16,7 +16,7 @@ import {
   ChevronDown,
   ChevronUp,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { API } from "./lib/api";
 import { formatBytes, formatScore, scorePct } from "./lib/format";
 import { sampleText } from "./lib/constants";
@@ -25,8 +25,7 @@ import { AnswerContent } from "./components/AnswerContent";
 import { EvaluationPanel } from "./components/EvaluationPanel";
 import { PipelinePanel } from "./components/PipelinePanel";
 import { SourceRow } from "./components/SourceRow";
-import { VectorSpace } from "./components/VectorSpace";
-import type { AskResponse, Latencies, Match, RackPoint, RackSource, SpaceSnapshot, VerificationState } from "./types";
+import type { AskResponse, Latencies, Match, RackSource, SpaceSnapshot, VerificationState } from "./types";
 
 export default function App() {
   const [space, setSpace] = useState<SpaceSnapshot | null>(null);
@@ -51,8 +50,6 @@ export default function App() {
   const [verification, setVerification] = useState<VerificationState | null>(null);
   const [insufficient, setInsufficient] = useState<boolean | null>(null);
   const [hasAsked, setHasAsked] = useState(false);
-  const [queryPoint, setQueryPoint] = useState<RackPoint | null>(null);
-  const [selectedPoint, setSelectedPoint] = useState<RackPoint | null>(null);
   const [isAddingSource, setIsAddingSource] = useState(false);
   const [isAsking, setIsAsking] = useState(false);
   const [removingSourceId, setRemovingSourceId] = useState<string | null>(null);
@@ -154,11 +151,9 @@ export default function App() {
     }
   };
 
-  const points = useMemo(() => space?.points ?? [], [space]);
   const sourceCount = space?.sources.length ?? 0;
   const pointCount = space?.points.length ?? 0;
   const provider = space?.provider ?? "loading";
-  const projection = space?.projection?.method?.replace("_", " ").toUpperCase() ?? "PCA 3D";
 
   async function refreshSpace() {
     const res = await fetch(`${API}/space`);
@@ -223,8 +218,6 @@ export default function App() {
       const data = await res.json();
       setSpace(data.space);
       setMatches((current) => current.filter((match) => match.source_id !== source.id));
-      if (selectedPoint?.source_id === source.id) setSelectedPoint(null);
-      if (queryPoint) setQueryPoint(null);
       setSourceStatus(`${source.title} removed.`);
     } catch (error) {
       setSourceError(error instanceof Error ? error.message : "Delete failed.");
@@ -286,7 +279,6 @@ export default function App() {
         setVerification({ unavailable: true, reason: "Verification did not run for this answer." });
       }
       setHasAsked(true);
-      setQueryPoint(data.query_point);
       setSpace(data.space);
       setQaStatus(`Retrieved ${data.matches.length} citation${data.matches.length === 1 ? "" : "s"}.`);
     } catch (error) {
@@ -505,66 +497,31 @@ export default function App() {
           </section>
         </aside>
 
-        <section className="space-stage">
-          <div className="stage-header">
+        <section className="panel qa-panel">
+          <div className="panel-heading">
             <div>
-              <h2>Embedding Space</h2>
-              <p>{space?.dimensions ?? 768}D embeddings · {projection} · one point per source</p>
+              <h2>Q&A</h2>
+              <p>Ask a question and read the grounded answer here.</p>
             </div>
-            <div className="stage-tools">
-              <div className="modality-key" aria-label="Modality legend">
-                {(["Text", "Image", "Audio", "Video", "PDF", "Query"] as const).map((item) => (
-                  <span key={item} className={`modality-key-item key-${item.toLowerCase()}`}>{item}</span>
-                ))}
-              </div>
-              <div className="space-readout" aria-label="Embedding space status">
-                <span>{sourceCount} sources</span>
-                <span>{matches.length ? `${matches.length} matched` : "ready"}</span>
-              </div>
-            </div>
+            <Bot size={18} />
           </div>
-          <VectorSpace
-            points={points}
-            queryPoint={queryPoint}
-            matches={matches}
-            selectedId={selectedPoint?.id ?? null}
-            onSelect={setSelectedPoint}
-          />
-          {selectedPoint && (
-            <div className="hover-card">
-              <div className={`mini-dot ${selectedPoint.modality}`} />
-              <strong>{selectedPoint.title}</strong>
-              <span>{selectedPoint.modality} · {selectedPoint.id}</span>
-              <p>{selectedPoint.preview}</p>
+          <label className="field-label">Question</label>
+          <textarea className="question-box" value={question} onChange={(event) => setQuestion(event.target.value)} aria-label="Question" />
+          <button className="primary-button" onClick={askQuestion} disabled={isAsking}>
+            {isAsking ? <Loader2 className="spin" size={16} /> : <Send size={16} />} Ask question
+          </button>
+          {(qaStatus || qaError) && (
+            <div className={`inline-status ${qaError ? "error" : "success"}`} role="status">
+              {qaError || qaStatus}
             </div>
           )}
+          <div className="answer-box prominent-answer">
+            <MessageSquare size={16} />
+            <AnswerContent answer={answer} />
+          </div>
         </section>
 
         <aside className="right-rail">
-          <section className="panel qa-panel">
-            <div className="panel-heading">
-              <div>
-                <h2>Q&A</h2>
-                <p>Ask a question and read the grounded answer here.</p>
-              </div>
-              <Bot size={18} />
-            </div>
-            <label className="field-label">Question</label>
-            <textarea className="question-box" value={question} onChange={(event) => setQuestion(event.target.value)} aria-label="Question" />
-            <button className="primary-button" onClick={askQuestion} disabled={isAsking}>
-              {isAsking ? <Loader2 className="spin" size={16} /> : <Send size={16} />} Ask question
-            </button>
-            {(qaStatus || qaError) && (
-              <div className={`inline-status ${qaError ? "error" : "success"}`} role="status">
-                {qaError || qaStatus}
-              </div>
-            )}
-            <div className="answer-box prominent-answer">
-              <MessageSquare size={16} />
-              <AnswerContent answer={answer} />
-            </div>
-          </section>
-
           <section className="panel trace-panel">
             <div className="panel-heading">
               <div>
@@ -617,8 +574,6 @@ export default function App() {
                   <button
                     className="citation-row"
                     key={match.id}
-                    onMouseEnter={() => setSelectedPoint({ ...match, color: "#3b82f6", preview: match.text })}
-                    onMouseLeave={() => setSelectedPoint(null)}
                   >
                     <div className="citation-top">
                       <span><Icon size={14} /> {match.title}</span>
