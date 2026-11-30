@@ -7,6 +7,7 @@ import re
 import tempfile
 import threading
 import time
+import unicodedata
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -38,6 +39,9 @@ EMBED_MODEL = "gemini-embedding-2"
 DEFAULT_DIMENSIONS = 768
 CHUNK_WORDS = 170
 CHUNK_OVERLAP = 35
+RRF_RANK_CONSTANT = 60
+PDF_TEXT_MODEL = os.getenv("PDF_TEXT_EXTRACTION_MODEL", "gemini-3-flash-preview")
+PDF_TEXT_EXTRACTION_TIMEOUT_MS = 60_000
 INLINE_MEDIA_LIMIT_BYTES = 18 * 1024 * 1024
 FILE_API_POLL_SECONDS = 2
 FILE_API_MAX_WAIT_SECONDS = 90
@@ -56,6 +60,14 @@ MODALITY_COLORS = {
     "audio": "#dfa88f",
     "video": "#e6e5e0",
     "query": "#f54e00",
+}
+_LEXICAL_STOP_WORDS = {
+    "a", "an", "and", "are", "as", "at", "about", "according", "based", "by",
+    "can", "could", "did", "do", "does", "for", "from", "give", "has", "have",
+    "how", "i", "in", "is", "it", "list", "me", "mention", "mentioned", "of",
+    "on", "or", "please", "provide", "resume", "say", "show", "source", "tell",
+    "that", "the", "their", "this", "to", "was", "were", "what", "when", "where",
+    "which", "who", "with", "would", "you", "your", "document", "file", "cv",
 }
 
 
@@ -83,8 +95,28 @@ class RackSource:
 
 
 def _clean_text(text: str) -> str:
-    text = re.sub(r"\s+", " ", text or "").strip()
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]+", " ", text or "")
+    text = re.sub(r"\s+", " ", text).strip()
     return text
+
+
+def _lexical_features(query: str, text: str) -> tuple[float, bool]:
+    normalize = lambda value: unicodedata.normalize("NFKC", value).casefold()
+    query_tokens = [
+        token for token in re.findall(r"(?u)[^\W_]+", normalize(query))
+        if token not in _LEXICAL_STOP_WORDS
+    ]
+    document_tokens = re.findall(r"(?u)[^\W_]+", normalize(text))
+    if not query_tokens or not document_tokens:
+        return 0.0, False
+    unique_query_tokens = set(query_tokens)
+    document_token_set = set(document_tokens)
+    matched = unique_query_tokens & document_token_set
+    score = len(matched) / len(unique_query_tokens)
+    normalized_query = " ".join(re.findall(r"(?u)[^\W_]+", normalize(query)))
+    normalized_text = " ".join(document_tokens)
+    exact_phrase = bool(normalized_query and normalized_query in normalized_text)
+    return round(score, 4), exact_phrase or score >= 0.5
 
 
 def _chunk_text(text: str) -> list[str]:
@@ -451,6 +483,173 @@ class MultimodalRagStore:
                 return self._embed_uploaded_file(data, mime_type, title, timeout=timeout, deadline=deadline), "gemini-file-api"
             raise
 
+    def _upload_file_for_generation(self, data: bytes, title: str, mime_type: str) -> Any:
+        client = self._require_client()
+        suffix = Path(title).suffix or self._suffix_from_mime(mime_type)
+        uploaded = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=suffix, delete=True) as temp_file:
+                temp_file.write(data)
+                temp_file.flush()
+                uploaded = client.files.upload(
+                    file=temp_file.name,
+                    config=types.UploadFileConfig(mime_type=mime_type, display_name=title),
+                )
+
+            waited = 0
+            while getattr(getattr(uploaded, "state", None), "name", "") == "PROCESSING":
+                if waited >= FILE_API_MAX_WAIT_SECONDS:
+                    raise ValueError(
+                        "Gemini is still processing this PDF. Try a smaller document or upload it again."
+                    )
+                time.sleep(FILE_API_POLL_SECONDS)
+                waited += FILE_API_POLL_SECONDS
+                uploaded = client.files.get(name=uploaded.name)
+
+            state_name = getattr(getattr(uploaded, "state", None), "name", "")
+            if state_name and state_name not in {"ACTIVE", "SUCCEEDED"}:
+                raise ValueError(f"Gemini could not process this PDF. File state: {state_name}.")
+            return uploaded
+        except Exception:
+            uploaded_name = getattr(uploaded, "name", None)
+            if uploaded_name:
+                try:
+                    client.files.delete(name=uploaded_name)
+                except Exception as cleanup_error:
+                    self._emit(
+                        "file_cleanup_failed",
+                        {"name": uploaded_name, "error": str(cleanup_error)},
+                    )
+            raise
+
+    @staticmethod
+    def _response_text(response: Any) -> str:
+        text = getattr(response, "text", None)
+        if isinstance(text, str):
+            return text
+        parts: list[str] = []
+        for candidate in getattr(response, "candidates", None) or []:
+            content = getattr(candidate, "content", None)
+            for part in getattr(content, "parts", None) or []:
+                part_text = getattr(part, "text", None)
+                if isinstance(part_text, str):
+                    parts.append(part_text)
+        return "\n".join(parts)
+
+    def _extract_pdf_pages_with_gemini(
+        self,
+        data: bytes,
+        title: str,
+        page_numbers: list[int],
+    ) -> dict[int, str]:
+        client = self._require_client()
+        page_list = ", ".join(str(number) for number in page_numbers)
+        prompt = (
+            "Extract all readable text from the specified PDF pages. Preserve names, "
+            "numbers, dates, and wording exactly. Do not summarize, infer, or add "
+            "content. Return each requested page as text after one exact marker "
+            "on its own line in this format: [[PAGE: 1]]. Do not include any other "
+            f"pages. Requested page numbers: {page_list}."
+        )
+        uploaded = None
+        try:
+            if len(data) > INLINE_MEDIA_LIMIT_BYTES:
+                uploaded = self._upload_file_for_generation(data, title, "application/pdf")
+                part = types.Part.from_uri(
+                    file_uri=uploaded.uri,
+                    mime_type="application/pdf",
+                )
+            else:
+                part = types.Part.from_bytes(data=data, mime_type="application/pdf")
+
+            response = client.models.generate_content(
+                model=PDF_TEXT_MODEL,
+                contents=[prompt, part],
+                config=types.GenerateContentConfig(
+                    temperature=0.0,
+                    http_options=types.HttpOptions(
+                        timeout=PDF_TEXT_EXTRACTION_TIMEOUT_MS,
+                        retry_options=types.HttpRetryOptions(attempts=1),
+                    ),
+                ),
+            )
+            output = self._response_text(response).strip()
+            markers = list(re.finditer(r"(?m)^\s*\[\[PAGE:\s*(\d+)\s*\]\]\s*$", output))
+            if not markers:
+                if len(page_numbers) == 1 and output:
+                    return {page_numbers[0]: output}
+                raise ValueError("Gemini did not return page markers for scanned PDF text.")
+
+            extracted: dict[int, str] = {}
+            for index, marker in enumerate(markers):
+                page_number = int(marker.group(1))
+                end = markers[index + 1].start() if index + 1 < len(markers) else len(output)
+                if page_number not in page_numbers or page_number in extracted:
+                    continue
+                extracted[page_number] = _clean_text(output[marker.end():end])
+            if any(page_number not in extracted for page_number in page_numbers):
+                raise ValueError("Gemini did not return text for every scanned PDF page.")
+            return extracted
+        finally:
+            uploaded_name = getattr(uploaded, "name", None)
+            if uploaded_name:
+                try:
+                    client.files.delete(name=uploaded_name)
+                except Exception as exc:
+                    self._emit("file_cleanup_failed", {"name": uploaded_name, "error": str(exc)})
+
+    def _extract_pdf_pages(
+        self,
+        data: bytes,
+        title: str,
+    ) -> tuple[list[tuple[int, str]], str, int, int]:
+        try:
+            from pypdf import PdfReader
+        except ImportError as exc:
+            raise RuntimeError("PDF ingestion requires pypdf. Install backend requirements and retry.") from exc
+
+        try:
+            from io import BytesIO
+
+            reader = PdfReader(BytesIO(data), strict=False)
+            if reader.is_encrypted:
+                if not reader.decrypt(""):
+                    raise ValueError("Encrypted PDFs are not supported.")
+            pages_total = len(reader.pages)
+            pages = [
+                (index + 1, _clean_text(page.extract_text() or ""))
+                for index, page in enumerate(reader.pages)
+            ]
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError(f"Could not extract text from PDF '{title}': {exc}") from exc
+
+        pages_without_text = [number for number, text in pages if not text]
+        has_native_text = any(text for _, text in pages)
+        ocr_page_count = 0
+        extraction_method = "pypdf"
+        if pages_without_text:
+            try:
+                extracted = self._extract_pdf_pages_with_gemini(data, title, pages_without_text)
+            except Exception as exc:
+                raise ValueError(
+                    f"PDF text extraction failed for page(s) {', '.join(map(str, pages_without_text))}: {exc}"
+                ) from exc
+            pages = [
+                (number, extracted.get(number, text) if not text else text)
+                for number, text in pages
+            ]
+            ocr_page_count = sum(bool(extracted.get(number)) for number in pages_without_text)
+            extraction_method = "pypdf+gemini" if has_native_text else "gemini"
+
+        pages = [(number, text) for number, text in pages if text]
+        if not pages:
+            raise ValueError(
+                "PDF contains no extractable text. Gemini multimodal extraction returned no readable content."
+            )
+        return pages, extraction_method, ocr_page_count, pages_total
+
     def _validate_vector(self, vector: list[float]) -> None:
         if not isinstance(vector, (list, tuple)):
             raise ValueError("Chunk embeddings must be provided as a vector (list of floats).")
@@ -617,15 +816,70 @@ class MultimodalRagStore:
             self._require_collection()
             modality = self._modality_from_mime(mime_type)
             title = title.strip() or "Uploaded source"
+            source_id = self._source_id_for_file(title, data, mime_type, notes, modality)
+
+            if mime_type == "application/pdf":
+                pages, extraction_method, ocr_page_count, pages_total = self._extract_pdf_pages(data, title)
+                chunk_texts: list[str] = []
+                chunk_metadatas: list[dict[str, Any]] = []
+                for page_number, page_text in pages:
+                    for chunk in _chunk_text(page_text):
+                        chunk_texts.append(chunk)
+                        chunk_metadatas.append(
+                            {
+                                "mime_type": mime_type,
+                                "page_number": page_number,
+                                "evidence_type": "pdf_page_text",
+                                "text_extraction_method": extraction_method,
+                            }
+                        )
+
+                clean_notes = _clean_text(notes)
+                if clean_notes:
+                    chunk_texts.append(f"Uploader notes: {clean_notes}")
+                    chunk_metadatas.append(
+                        {
+                            "mime_type": mime_type,
+                            "evidence_type": "user_notes",
+                            "text_extraction_method": "user-provided",
+                        }
+                    )
+
+                if not chunk_texts:
+                    raise ValueError("PDF produced no textual evidence to index.")
+                source_metadata = {
+                    "mime_type": mime_type,
+                    "bytes": len(data),
+                    "pages_total": pages_total,
+                    "text_extraction_method": extraction_method,
+                    "ocr_pages": ocr_page_count,
+                    "embedding_path": "gemini-text-chunks",
+                    "annotation_blended": False,
+                }
+                source_summary = _clean_text(" ".join(text for _, text in pages))[:220]
+                vectors: list[list[float]] = []
+                for chunk_text in chunk_texts:
+                    vector = self._embed_text(chunk_text, "task: retrieval document")
+                    self._validate_vector(vector)
+                    vectors.append(vector)
+                return self._ingest_chunks(
+                    source_id=source_id,
+                    title=title,
+                    modality=modality,
+                    summary=source_summary,
+                    chunk_texts=chunk_texts,
+                    chunk_metadatas=chunk_metadatas,
+                    source_metadata=source_metadata,
+                    vectors=vectors,
+                    seed=False,
+                )
+
             display_text = _clean_text(notes) or f"{title} ({mime_type}) embedded natively in Gemini Embedding 2."
             annotation_text = _clean_text(f"{title}. {display_text}")
-
             media_vector, embedding_path = self._embed_file(data, mime_type, title, display_text)
             annotation_vector = self._embed_text(annotation_text, "task: retrieval document")
             vector = _blend_vectors(media_vector, annotation_vector)
             self._validate_vector(vector)
-
-            source_id = self._source_id_for_file(title, data, mime_type, notes, modality)
             source_metadata = {
                 "mime_type": mime_type,
                 "bytes": len(data),
@@ -645,7 +899,7 @@ class MultimodalRagStore:
                 title=title,
                 modality=modality,
                 summary=display_text[:220],
-                chunk_texts=[display_text],
+                chunk_texts=[annotation_text],
                 chunk_metadatas=[chunk_metadata],
                 source_metadata=source_metadata,
                 vectors=[vector],
@@ -815,31 +1069,31 @@ class MultimodalRagStore:
                 }
 
             source_by_id = {source.id: source for source in self.sources}
-            nearest = self._query_collection(collection, query_vector, min(top_k * 3, count))
+            ranked_candidates = self._hybrid_candidates(
+                query,
+                query_vector,
+                min(max(top_k * 3, top_k), count),
+            )
             source_matches: dict[str, dict[str, Any]] = {}
-            for chunk_id, text, metadata, distance in zip(
-                nearest["ids"], nearest["documents"], nearest["metadatas"], nearest["distances"]
-            ):
-                meta = metadata or {}
-                source_id = str(meta.get("source_id", ""))
+            for candidate in ranked_candidates:
+                meta = candidate["metadata"]
+                source_id = candidate["source_id"]
                 source = source_by_id.get(source_id)
                 if source is None:
                     continue
-                score = round(1.0 - float(distance), 4)
-                current = source_matches.get(source_id)
-                if not current or score > current["score"]:
+                if source_id not in source_matches:
                     source_matches[source_id] = {
                         "id": source.id,
                         "source_id": source.id,
                         "title": source.title,
                         "modality": source.modality,
-                        "text": text,
-                        "score": score,
+                        "text": candidate["text"],
+                        "score": candidate["similarity"],
                         "projection": projections.get(source.id, {"x": 0.0, "y": 0.0, "z": 0.0}),
-                        "metadata": {"best_chunk": chunk_id, **meta},
+                        "metadata": {"best_chunk": candidate["id"], **meta},
                     }
 
-            matches = sorted(source_matches.values(), key=lambda item: item["score"], reverse=True)[:top_k]
+            matches = list(source_matches.values())[:max(0, top_k)]
             self._emit("query_embedded", {"query": query, "matches": [m["id"] for m in matches]})
             return {
                 "query_point": query_point,
@@ -885,23 +1139,11 @@ class MultimodalRagStore:
                     "space": self.snapshot(projections=projections),
                 }
 
-            nearest = self._query_collection(collection, query_vector, min(candidate_k, count))
-            candidates: list[dict[str, Any]] = []
-            for chunk_id, text, metadata, distance in zip(
-                nearest["ids"], nearest["documents"], nearest["metadatas"], nearest["distances"]
-            ):
-                meta = metadata or {}
-                candidates.append(
-                    {
-                        "id": chunk_id,
-                        "source_id": str(meta.get("source_id", "")),
-                        "title": str(meta.get("title", "")),
-                        "modality": str(meta.get("modality", "text")),
-                        "text": text,
-                        "similarity": round(1.0 - float(distance), 4),
-                        "metadata": dict(meta),
-                    }
-                )
+            candidates = self._hybrid_candidates(
+                query,
+                query_vector,
+                min(max(0, candidate_k), count),
+            )
             self._emit("query_embedded", {"query": query, "matches": [c["id"] for c in candidates]})
             return {
                 "query": query,
@@ -917,6 +1159,8 @@ class MultimodalRagStore:
             raise RuntimeError(f"ChromaDB failed to count stored chunks: {exc}") from exc
 
     def _query_collection(self, collection: Any, vector: list[float], n_results: int) -> dict[str, list[Any]]:
+        if n_results <= 0:
+            return {"ids": [], "distances": [], "metadatas": [], "documents": []}
         try:
             result = collection.query(
                 query_embeddings=[vector],
@@ -926,6 +1170,98 @@ class MultimodalRagStore:
         except Exception as exc:
             raise RuntimeError(f"ChromaDB query failed: {exc}") from exc
         return self._normalize_query_result(result)
+
+    def _hybrid_candidates(
+        self,
+        query: str,
+        query_vector: list[float],
+        candidate_k: int,
+    ) -> list[dict[str, Any]]:
+        if candidate_k <= 0:
+            return []
+
+        vector_results = self._query_collection(
+            self._require_collection(),
+            query_vector,
+            min(candidate_k, self._collection_count(self._require_collection())),
+        )
+        vector_candidates: dict[str, dict[str, Any]] = {}
+        vector_order: list[str] = []
+        for chunk_id, text, metadata, distance in zip(
+            vector_results["ids"],
+            vector_results["documents"],
+            vector_results["metadatas"],
+            vector_results["distances"],
+        ):
+            meta = dict(metadata or {})
+            vector_candidates[chunk_id] = {
+                "id": chunk_id,
+                "source_id": str(meta.get("source_id", "")),
+                "title": str(meta.get("title", "")),
+                "modality": str(meta.get("modality", "text")),
+                "text": text or "",
+                "similarity": round(1.0 - float(distance), 4),
+                "metadata": meta,
+            }
+            vector_order.append(chunk_id)
+
+        lexical_results: list[tuple[str, float, bool, RackChunk]] = []
+        for chunk in self.chunks:
+            lexical_score, exact_match = _lexical_features(query, chunk.text)
+            if lexical_score > 0:
+                lexical_results.append((chunk.id, lexical_score, exact_match, chunk))
+        lexical_results.sort(
+            key=lambda item: (not item[2], -item[1], item[0])
+        )
+        lexical_order = [item[0] for item in lexical_results[:candidate_k]]
+        lexical_by_id = {item[0]: item for item in lexical_results[:candidate_k]}
+
+        vector_ranks = {chunk_id: rank for rank, chunk_id in enumerate(vector_order, start=1)}
+        lexical_ranks = {chunk_id: rank for rank, chunk_id in enumerate(lexical_order, start=1)}
+        candidate_ids = set(vector_ranks) | set(lexical_ranks)
+        ideal_rrf_score = 2 / (RRF_RANK_CONSTANT + 1)
+        candidates: list[dict[str, Any]] = []
+        for chunk_id in candidate_ids:
+            candidate = vector_candidates.get(chunk_id)
+            lexical = lexical_by_id.get(chunk_id)
+            if candidate is None and lexical is not None:
+                chunk = lexical[3]
+                candidate = {
+                    "id": chunk.id,
+                    "source_id": chunk.source_id,
+                    "title": chunk.title,
+                    "modality": chunk.modality,
+                    "text": chunk.text,
+                    "similarity": 0.0,
+                    "metadata": dict(chunk.metadata),
+                }
+            if candidate is None:
+                continue
+            lexical_score = lexical[1] if lexical is not None else _lexical_features(query, candidate["text"])[0]
+            exact_match = lexical[2] if lexical is not None else _lexical_features(query, candidate["text"])[1]
+            rank_score = sum(
+                1 / (RRF_RANK_CONSTANT + rank)
+                for rank in (vector_ranks.get(chunk_id), lexical_ranks.get(chunk_id))
+                if rank is not None
+            )
+            candidates.append(
+                {
+                    **candidate,
+                    "lexical_score": lexical_score,
+                    "exact_match": exact_match,
+                    "retrieval_score": round(rank_score / ideal_rrf_score, 6),
+                }
+            )
+        candidates.sort(
+            key=lambda item: (
+                -item["retrieval_score"],
+                not item["exact_match"],
+                -item["lexical_score"],
+                -item["similarity"],
+                item["id"],
+            )
+        )
+        return candidates[:candidate_k]
 
     @staticmethod
     def _normalize_query_result(result: Any) -> dict[str, list[Any]]:
@@ -970,18 +1306,23 @@ class MultimodalRagStore:
         return self.retrieval_payload(results)
 
     def retrieval_payload(self, results: dict[str, Any]) -> dict[str, Any]:
+        matches = []
+        for match in results["matches"]:
+            item = {
+                "citation": match["id"],
+                "source": match["title"],
+                "modality": match["modality"],
+                "similarity": match["score"],
+                "evidence": match["text"],
+            }
+            metadata = match.get("metadata") or {}
+            page_number = metadata.get("page_number")
+            if isinstance(page_number, int) and not isinstance(page_number, bool):
+                item["page_number"] = page_number
+            matches.append(item)
         return {
             "provider": self.embedding_provider,
-            "matches": [
-                {
-                    "citation": match["id"],
-                    "source": match["title"],
-                    "modality": match["modality"],
-                    "similarity": match["score"],
-                    "evidence": match["text"],
-                }
-                for match in results["matches"]
-            ],
+            "matches": matches,
         }
 
     def space_tool(self) -> dict[str, Any]:

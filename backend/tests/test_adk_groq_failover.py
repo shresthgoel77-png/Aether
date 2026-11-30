@@ -116,15 +116,15 @@ def test_optional_tier_disabled_by_default(rig, monkeypatch, flag):
     if flag is not None:
         monkeypatch.setenv("ADK_GROQ_FAILOVER", flag)
     result = run()
-    assert rig.order == ["gemini", "direct"]
-    assert result.used_fallback and "tool-loop" not in result.detail
+    assert rig.order == ["direct"]
+    assert not result.used_fallback and result.answer == "Direct grounded answer."
 
 
 def test_master_switch_also_required(rig, monkeypatch):
     enable(monkeypatch)
     monkeypatch.setenv("GROQ_FAILOVER_ENABLED", "false")
     run()
-    assert rig.order == ["gemini", "direct"]  # Injected direct client remains independently testable.
+    assert rig.order == ["direct"]  # Injected direct client remains independently testable.
 
 
 def test_unconfigured_groq_cannot_enable_optional_tier(rig, monkeypatch):
@@ -135,32 +135,25 @@ def test_unconfigured_groq_cannot_enable_optional_tier(rig, monkeypatch):
     assert rig.order == ["gemini"]
 
 
-def test_gemini_success_never_enters_either_groq_tier(rig, monkeypatch):
-    enable(monkeypatch)
-
-    async def primary(*args, **kwargs):
-        rig.order.append("gemini")
-        return " unchanged Gemini answer "
-
-    monkeypatch.setattr(server, "_run_adk_agent", primary)
+def test_groq_success_does_not_call_gemini_or_adk(rig):
     result = run()
-    assert rig.order == ["gemini"] and result.answer == " unchanged Gemini answer "
+    assert rig.order == ["direct"] and result.answer == "Direct grounded answer."
     assert not result.used_fallback and rig.generator.state.groq is rig.direct
 
 
-def test_adk_handoff_uses_same_packet_and_does_not_call_direct(rig, monkeypatch):
+def test_optional_adk_primary_uses_same_packet_without_direct_call(rig, monkeypatch):
     enable(monkeypatch)
     result = run()
-    assert rig.order == ["gemini", "adk"] and not rig.direct.calls
+    assert rig.order == ["adk"] and not rig.direct.calls
     assert all(packet is PACKET for packet in rig.packets)
-    assert result.used_fallback and result.detail == "Groq ADK tool-loop fallback."
+    assert not result.used_fallback and result.answer == "Groq tool-loop answer."
     assert rig.generator.state.groq is rig.direct
 
 
 def test_cooldown_skips_gemini_but_still_tries_optional_tool_loop(rig, monkeypatch):
     enable(monkeypatch)
     rig.generator.state.cooldown.open(server.GENERATION_MODEL, "api-key:", 45)
-    assert run().used_fallback
+    assert not run().used_fallback
     assert rig.order == ["adk"]
 
 
@@ -176,8 +169,8 @@ def test_eligible_adk_failure_proceeds_once_to_direct(rig, monkeypatch, outcome)
 
     monkeypatch.setattr(server, "_run_groq_adk_agent", adk)
     result = run()
-    assert rig.order == ["gemini", "adk", "direct"] and len(rig.direct.calls) == 1
-    assert result.answer == "Direct grounded answer." and "Direct Groq" in result.detail
+    assert rig.order == ["adk", "direct"] and len(rig.direct.calls) == 1
+    assert result.answer == "Direct grounded answer." and not result.used_fallback
 
 
 @pytest.mark.parametrize("outcome", [error(400), error(401), ValueError("programming error"), RuntimeError("safety refusal")])
@@ -191,10 +184,11 @@ def test_ineligible_adk_failure_does_not_retry_another_provider(rig, monkeypatch
     monkeypatch.setattr(server, "_run_groq_adk_agent", adk)
     with pytest.raises(AnswerUnavailable):
         run()
-    assert rig.order == ["gemini", "adk"] and not rig.direct.calls
+    expected_order = ["adk"] if isinstance(outcome, ValueError) else ["adk", "gemini"]
+    assert rig.order == expected_order and not rig.direct.calls
 
 
-@pytest.mark.parametrize("elapsed,direct_runs", [(16, True), (21, False)])
+@pytest.mark.parametrize("elapsed,direct_runs", [(6, True), (11, False)])
 def test_optional_loop_cannot_reset_shared_deadline(rig, monkeypatch, elapsed, direct_runs):
     enable(monkeypatch)
     clock = SimpleNamespace(now=100.0)
@@ -203,7 +197,7 @@ def test_optional_loop_cannot_reset_shared_deadline(rig, monkeypatch, elapsed, d
 
     async def adk(*args, **kwargs):
         rig.order.append("adk")
-        assert kwargs["deadline"] == 115
+        assert kwargs["deadline"] == 105
         clock.now += elapsed
         return "late tool-loop success"
 
@@ -212,6 +206,7 @@ def test_optional_loop_cannot_reset_shared_deadline(rig, monkeypatch, elapsed, d
         result = run()
         assert result.answer == "Direct grounded answer."
         assert rig.direct.calls[0][1]["timeout"] == 4
+        assert rig.order == ["adk", "direct"]
     else:
         with pytest.raises(AnswerUnavailable):
             run()
@@ -239,7 +234,7 @@ def test_cancellation_aborts_tool_loop_without_late_direct_call(rig, monkeypatch
         with pytest.raises(asyncio.CancelledError):
             await task
         await asyncio.wait_for(finished.wait(), 2)
-        assert rig.order == ["gemini", "adk"] and not rig.direct.calls
+        assert rig.order == ["adk"] and not rig.direct.calls
         assert rig.generator.state.groq is rig.direct
 
     asyncio.run(scenario())
@@ -261,7 +256,7 @@ def test_missing_optional_dependency_degrades_to_direct(rig, monkeypatch):
     monkeypatch.setattr(server, "_run_groq_adk_agent", real)
     monkeypatch.setattr(builtins, "__import__", guarded)
     assert run().answer == "Direct grounded answer."
-    assert rig.order == ["gemini", "direct"]
+    assert rig.order == ["direct"]
 
 
 REAL_ADK_RUNNER = server._run_groq_adk_agent
@@ -272,7 +267,7 @@ def test_injected_direct_client_without_exposed_key_keeps_working(rig, monkeypat
     rig.direct.api_key = None
     monkeypatch.setattr(server, "_run_groq_adk_agent", REAL_ADK_RUNNER)
     assert run().answer == "Direct grounded answer."
-    assert rig.order == ["gemini", "direct"]
+    assert rig.order == ["direct"]
 
 
 def test_real_litellm_adapter_executes_tools_with_fresh_isolated_sessions(rig, monkeypatch):

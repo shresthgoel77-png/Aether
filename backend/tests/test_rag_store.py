@@ -1,5 +1,6 @@
 import hashlib
 import math
+from pathlib import Path
 
 import pytest
 
@@ -135,24 +136,28 @@ def test_chroma_error_invalid_persist_path(tmp_path, monkeypatch):
         broken.remove_source("anything")
 
 
-def test_file_source_metadata_survives_restart(store):
+def test_file_source_metadata_survives_restart(store, make_text_pdf):
+    pdf_bytes = make_text_pdf(["Resume Name: Shresth Goel. Education: BSc Computer Science."])
     source = store.add_file_source(
         title="note.pdf",
-        data=b"%PDF-1.4 fake pdf bytes",
+        data=pdf_bytes,
         mime_type="application/pdf",
         notes="my pdf notes",
     )
     assert source.modality == "pdf"
     assert source.metadata["mime_type"] == "application/pdf"
+    assert source.metadata["embedding_path"] == "gemini-text-chunks"
+    assert source.metadata["text_extraction_method"] == "pypdf"
     assert source.summary
+    assert any("Shresth Goel" in chunk.text for chunk in store.chunks)
 
     restarted = _restart_store(store)
     rebuilt = restarted.sources[0]
     assert rebuilt.id == source.id
     assert rebuilt.modality == "pdf"
     assert rebuilt.metadata.get("mime_type") == "application/pdf"
-    assert rebuilt.metadata.get("embedding_path") == "test-file-api"
-    assert restarted._collection.count() == 1
+    assert rebuilt.metadata.get("embedding_path") == "gemini-text-chunks"
+    assert restarted._collection.count() == source.chunks
 
 
 def test_malformed_embedding_rejected(store):
@@ -190,4 +195,6 @@ def test_retrieve_candidates_with_k_larger_than_corpus_is_graceful(store):
 def test_default_persist_directory(tmp_path, monkeypatch):
     monkeypatch.delenv("CHROMA_PERSIST_DIRECTORY", raising=False)
     store = MultimodalRagStore()
-    assert store.persist_directory.endswith("backend/chroma_db")
+    default_path = Path(store.persist_directory)
+    assert default_path.name == "chroma_db"
+    assert default_path.parent.name == "backend"

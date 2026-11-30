@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import math
 import os
 import random
@@ -63,6 +64,10 @@ class FailoverDeadlineExceeded(TimeoutError):
 
 class FailoverCancelled(CancelledError):
     """The caller cancelled the operation; never start another provider call."""
+
+
+class ProviderOutputInvalid(RuntimeError):
+    """A provider returned malformed structured output."""
 
 
 _TRANSIENT_CODES = {408, 429, 500, 502, 503, 504}
@@ -163,22 +168,56 @@ def retry_after_seconds(exc: BaseException, *, wall_time: Callable[[], float] = 
         return None
 
 
+MIN_GEMINI_TIMEOUT_SECONDS = 10.0
+logger = logging.getLogger("text_failover")
+
+
+def configured_timeout_seconds(
+    name: str,
+    default: float,
+    *,
+    minimum: float = MIN_GEMINI_TIMEOUT_SECONDS,
+) -> float:
+    """Read a stage timeout without configuring the Gemini SDK below its floor."""
+    raw = os.getenv(name)
+    try:
+        value = float(raw) if raw is not None else default
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a finite positive number.") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a finite positive number.")
+    if value < minimum:
+        logger.warning(
+            "%s is below the provider minimum; using %.1f seconds instead.",
+            name,
+            minimum,
+        )
+        return minimum
+    return value
+
+
 @dataclass(frozen=True)
 class RetryPolicy:
     attempts: int = 3  # TOTAL Gemini attempts, including the first request.
     base_ms: float = 500
     cooldown_seconds: float = 45
     fallback_reserve_seconds: float = 5
+    gemini_fallback_reserve_seconds: float = MIN_GEMINI_TIMEOUT_SECONDS
 
     def __post_init__(self) -> None:
         if isinstance(self.attempts, bool) or not isinstance(self.attempts, int) or self.attempts < 1:
             raise ValueError("attempts must be a positive integer (total attempts)")
-        for name in ("base_ms", "cooldown_seconds", "fallback_reserve_seconds"):
+        for name in (
+            "base_ms", "cooldown_seconds", "fallback_reserve_seconds",
+            "gemini_fallback_reserve_seconds",
+        ):
             value = getattr(self, name)
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be finite and nonnegative")
         if self.fallback_reserve_seconds < MIN_TIMEOUT_SECONDS:
             raise ValueError("fallback reserve must cover Groq's minimum request timeout")
+        if self.gemini_fallback_reserve_seconds < MIN_GEMINI_TIMEOUT_SECONDS:
+            raise ValueError("Gemini fallback reserve must cover Gemini's 10-second minimum request timeout")
 
     @classmethod
     def from_env(cls) -> RetryPolicy:
@@ -186,6 +225,10 @@ class RetryPolicy:
             attempts=int(os.getenv("GEMINI_RETRY_ATTEMPTS", "3")),
             base_ms=float(os.getenv("GEMINI_RETRY_BASE_MS", "500")),
             cooldown_seconds=float(os.getenv("GEMINI_COOLDOWN_SECONDS", "45")),
+            gemini_fallback_reserve_seconds=max(
+                MIN_GEMINI_TIMEOUT_SECONDS,
+                float(os.getenv("GEMINI_FALLBACK_RESERVE_SECONDS", str(MIN_GEMINI_TIMEOUT_SECONDS))),
+            ),
         )
 
 
@@ -230,7 +273,7 @@ _TEXT_COOLDOWN = GeminiTextCooldown()
 
 
 class GeminiTextFailover:
-    """Bounded Gemini attempts followed by at most ONE Groq request.
+    """Bounded text-provider calls with one-way Groq/Gemini handoff.
 
     No server/app state, embeddings, routing decisions, response parsing, or
     provider-to-provider retry loops live here. Inject a cooldown using the same
@@ -258,8 +301,14 @@ class GeminiTextFailover:
             raise FailoverDeadlineExceeded("Text generation deadline exceeded")
         return remaining
 
-    def _call(self, call: Callable[..., str], deadline: float,
-              cancel_event: threading.Event | None, *, request_deadline: float | None = None) -> str:
+    def _call(
+        self,
+        call: Callable[..., str],
+        deadline: float,
+        cancel_event: threading.Event | None,
+        *,
+        request_deadline: float | None = None,
+    ) -> str:
         self._check(deadline, cancel_event)
         request_end = min(deadline, request_deadline) if request_deadline is not None else deadline
         done = threading.Event()
@@ -277,8 +326,16 @@ class GeminiTextFailover:
 
         threading.Thread(target=worker, daemon=True).start()
         while not done.is_set():
-            done.wait(min(0.05, self._check(deadline, cancel_event)))
+            remaining = self._check(deadline, cancel_event)
+            request_remaining = request_end - self.clock()
+            if request_remaining <= 0:
+                if request_end >= deadline:
+                    raise FailoverDeadlineExceeded("Text generation deadline exceeded")
+                raise TimeoutError("Provider request timed out.")
+            done.wait(min(0.05, remaining, request_remaining))
         self._check(deadline, cancel_event)  # Late success/failure cannot revive the call.
+        if self.clock() >= request_end and request_end < deadline:
+            raise TimeoutError("Provider request timed out.")
         if errors:
             raise errors[0]
         return result[0]
@@ -301,14 +358,17 @@ class GeminiTextFailover:
         model: str, credential_context: str, timeout: float = 30,
         deadline: float | None = None, cancel_event: threading.Event | None = None,
         stage: str | None = None, groq_options: Mapping[str, Any] | None = None,
+        primary_provider: str = "gemini",
+        output_validator: Callable[[str], bool] | None = None,
     ) -> str:
         """Generate text within one budget, optionally shortened by a shared deadline.
 
         ``gemini_call(timeout=seconds)`` must make one request and return text.
-        SDK transport timeouts may retry, but an expired orchestration deadline
-        or caller cancellation terminates the entire operation. Groq is eligible
-        only when BOTH enabled and available, even for an injected wrapper.
+        An optional validator lets malformed structured output hand off to the
+        other provider. Groq is eligible only when BOTH enabled and available.
         """
+        if primary_provider not in {"gemini", "groq"}:
+            raise ValueError("primary_provider must be 'gemini' or 'groq'.")
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout must be finite and positive")
         if deadline is not None and not math.isfinite(deadline):
@@ -319,60 +379,149 @@ class GeminiTextFailover:
             raise ValueError("prompt, timeout and stage must use the explicit arguments")
         end = min(self.clock() + timeout, deadline) if deadline is not None else self.clock() + timeout
         remaining = self._check(end, cancel_event)
-        fallback = self.groq.enabled and self.groq.available and remaining > MIN_TIMEOUT_SECONDS
-        reserve = min(self.policy.fallback_reserve_seconds, max(MIN_TIMEOUT_SECONDS, remaining / 2)) if fallback else 0
-        primary_end = end - reserve
 
-        def secondary() -> str:
-            def request(*, timeout: float) -> str:
-                if timeout < MIN_TIMEOUT_SECONDS:
-                    raise FailoverDeadlineExceeded("Insufficient time for Groq's minimum timeout")
-                return self.groq.generate(prompt, timeout=timeout, stage=stage, **options)
+        groq_enabled = self.groq.enabled and self.groq.available
+        gemini_minimum = MIN_GEMINI_TIMEOUT_SECONDS
 
-            if self._check(end, cancel_event) < MIN_TIMEOUT_SECONDS:
-                # The existing wrapper clamps upward to one second. Do not let
-                # that clamp violate the caller's remaining deadline.
+        def validate(text: str, *, check_schema: bool) -> str:
+            if not isinstance(text, str):
+                raise ProviderOutputInvalid("Provider returned a non-text response.")
+            if check_schema and not text.strip():
+                raise ProviderOutputInvalid("Provider returned an empty response.")
+            if check_schema and output_validator is not None and not output_validator(text):
+                raise ProviderOutputInvalid("Provider returned output that failed validation.")
+            return text
+
+        def groq_request(*, timeout: float) -> str:
+            if timeout < MIN_TIMEOUT_SECONDS:
                 raise FailoverDeadlineExceeded("Insufficient time for Groq's minimum timeout")
-            return self._call(
-                request, end, cancel_event,
+            return validate(
+                self.groq.generate(prompt, timeout=timeout, stage=stage, **options),
+                check_schema=True,
             )
 
-        if fallback and self.cooldown.remaining(model, credential_context) > 0:
-            return secondary()
-        if fallback and primary_end <= self.clock():
-            return secondary()
-
-        for attempt in range(self.policy.attempts):
-            self._check(end, cancel_event)
-            if fallback and primary_end <= self.clock():
-                return secondary()
-            try:
-                # Bound the SDK request to the primary budget while monitoring
-                # the overall hard deadline. A timely SDK timeout can hand off
-                # using the reserve; an uncooperative call cannot outlive end.
-                return self._call(gemini_call, end, cancel_event, request_deadline=primary_end)
-            except Exception as exc:
-                self._check(end, cancel_event)
-                if not is_transient_error(exc):
+        def gemini_requests(
+            request_end: float,
+            *,
+            fallback: bool,
+            check_schema: bool,
+            handoff_on_rate_limit: bool = False,
+        ) -> str:
+            if fallback and self.cooldown.remaining(model, credential_context) > 0:
+                raise FailoverDeadlineExceeded("Gemini fallback is temporarily cooled down.")
+            last_error: Exception | None = None
+            for attempt in range(self.policy.attempts):
+                remaining_gemini = min(request_end, end) - self.clock()
+                if remaining_gemini < gemini_minimum:
+                    if last_error is not None:
+                        raise last_error
+                    raise FailoverDeadlineExceeded(
+                        "Insufficient time for Gemini's minimum 10-second request timeout."
+                    )
+                try:
+                    text = self._call(
+                        gemini_call,
+                        end,
+                        cancel_event,
+                        request_deadline=request_end,
+                    )
+                    return validate(text, check_schema=check_schema)
+                except (FailoverDeadlineExceeded, FailoverCancelled):
                     raise
+                except Exception as exc:
+                    self._check(end, cancel_event)
+                    last_error = exc
+                    if not is_transient_error(exc) or attempt + 1 == self.policy.attempts:
+                        raise
+                    rate_limited = status_code(exc) == 429 or (
+                        status_code(exc) is None and bool(re.search(
+                            r"\b(rate limit exceeded|too many requests|resource_exhausted)\b", str(exc), re.I,
+                        ))
+                    )
+                    if rate_limited and (fallback or handoff_on_rate_limit):
+                        cooldown = max(
+                            self.policy.cooldown_seconds,
+                            retry_after_seconds(exc, wall_time=self.wall_time) or 0,
+                        )
+                        self.cooldown.open(model, credential_context, cooldown)
+                        raise
+                    delay = self._backoff(attempt, exc)
+                    if delay + gemini_minimum > min(request_end, end) - self.clock():
+                        raise
+                    self._wait(delay, end, cancel_event)
+            raise AssertionError("unreachable")
+
+        if primary_provider == "groq" and groq_enabled:
+            # Reserve enough time for a valid Google GenAI request before
+            # dispatching Groq; never hand Gemini a sub-10-second deadline.
+            reserve = min(
+                max(self.policy.gemini_fallback_reserve_seconds, gemini_minimum),
+                max(0.0, remaining - MIN_TIMEOUT_SECONDS),
+            )
+            groq_end = end - reserve if reserve >= gemini_minimum else end
+            if groq_end - self.clock() >= MIN_TIMEOUT_SECONDS:
+                try:
+                    return self._call(
+                        groq_request,
+                        end,
+                        cancel_event,
+                        request_deadline=groq_end,
+                    )
+                except (FailoverDeadlineExceeded, FailoverCancelled):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise
+                    if self.clock() >= end:
+                        raise
+                except Exception:
+                    self._check(end, cancel_event)
+            return gemini_requests(end, fallback=True, check_schema=False)
+
+        if primary_provider == "groq":
+            return gemini_requests(end, fallback=False, check_schema=False)
+
+        fallback = groq_enabled and remaining > gemini_minimum + MIN_TIMEOUT_SECONDS
+        reserve = (
+            min(self.policy.fallback_reserve_seconds, max(MIN_TIMEOUT_SECONDS, remaining / 2))
+            if fallback else 0
+        )
+        primary_end = end - reserve
+
+        def groq_fallback() -> str:
+            if self._check(end, cancel_event) < MIN_TIMEOUT_SECONDS:
+                raise FailoverDeadlineExceeded("Insufficient time for Groq's minimum timeout")
+            return self._call(groq_request, end, cancel_event)
+
+        if fallback and self.cooldown.remaining(model, credential_context) > 0:
+            return groq_fallback()
+        if fallback and primary_end - self.clock() < gemini_minimum:
+            return groq_fallback()
+        try:
+            return gemini_requests(
+                primary_end,
+                fallback=False,
+                check_schema=fallback,
+                handoff_on_rate_limit=fallback,
+            )
+        except Exception as exc:
+            self._check(end, cancel_event)
+            should_fallback = fallback and (
+                isinstance(exc, ProviderOutputInvalid)
+                or (
+                    not isinstance(exc, (FailoverDeadlineExceeded, FailoverCancelled))
+                    and is_transient_error(exc)
+                )
+            )
+            if should_fallback:
                 rate_limited = status_code(exc) == 429 or (
                     status_code(exc) is None and bool(re.search(
                         r"\b(rate limit exceeded|too many requests|resource_exhausted)\b", str(exc), re.I,
                     ))
                 )
-                if fallback and rate_limited:
-                    cooldown = max(self.policy.cooldown_seconds,
-                                   retry_after_seconds(exc, wall_time=self.wall_time) or 0)
+                if rate_limited:
+                    cooldown = max(
+                        self.policy.cooldown_seconds,
+                        retry_after_seconds(exc, wall_time=self.wall_time) or 0,
+                    )
                     self.cooldown.open(model, credential_context, cooldown)
-                    return secondary()
-                if attempt + 1 == self.policy.attempts:
-                    if fallback:
-                        return secondary()
-                    raise
-                delay = self._backoff(attempt, exc)
-                if delay >= primary_end - self.clock():
-                    if fallback:
-                        return secondary()
-                    raise
-                self._wait(delay, end, cancel_event)
-        raise AssertionError("unreachable")
+                return groq_fallback()
+            raise

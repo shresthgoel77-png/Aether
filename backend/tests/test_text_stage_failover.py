@@ -156,8 +156,8 @@ def expire_worker_on_join(stage, instance, monkeypatch, entered):
 
 def test_successful_handoff_preserves_network_contract_and_result_semantics(stage, monkeypatch):
     monkeypatch.setenv(f"GROQ_{stage.name.upper()}_MODEL", f"secondary-{stage.name}")
-    primary, secondary = Gemini(api_error(429)), GroqSDK(stage.text)
-    instance = stage.cls(primary, timeout=10, groq_client=wrapper(secondary))
+    primary, secondary = Gemini(stage.text), GroqSDK(api_error(429))
+    instance = stage.cls(primary, timeout=20, groq_client=wrapper(secondary))
     assert_success(stage, run_stage(stage, instance))
     assert instance.client is primary
     assert len(primary.calls) == len(secondary.calls) == 1
@@ -167,7 +167,7 @@ def test_successful_handoff_preserves_network_contract_and_result_semantics(stag
     assert config.temperature == stage.temperature
     assert config.response_mime_type == "application/json"
     assert config.response_schema == stage.module.RESPONSE_SCHEMA
-    assert 0 < config.http_options.timeout <= 5000
+    assert 0 < config.http_options.timeout <= 20000
     assert config.http_options.retry_options.attempts == 1
     assert groq_call["model"] == f"secondary-{stage.name}"
     assert groq_call["temperature"] == stage.temperature
@@ -177,45 +177,50 @@ def test_successful_handoff_preserves_network_contract_and_result_semantics(stag
     assert 0 < groq_call["timeout"] <= instance.timeout
 
 
-def test_gemini_success_keeps_groq_unused(stage):
-    primary, secondary = Gemini(stage.text), GroqSDK()
+def test_groq_success_keeps_gemini_unused(stage):
+    primary, secondary = Gemini(stage.text), GroqSDK(stage.text)
     instance = stage.cls(primary, groq_client=wrapper(secondary))
     assert_success(stage, run_stage(stage, instance))
-    assert len(primary.calls) == 1 and not secondary.calls
+    assert not primary.calls and len(secondary.calls) == 1
 
 
-def test_transient_retry_can_recover_on_gemini(stage):
-    primary = Gemini(api_error(503), api_error(500), stage.text)
-    secondary = GroqSDK()
+def test_groq_transient_failure_hands_off_to_gemini(stage):
+    primary = Gemini(stage.text)
+    secondary = GroqSDK(api_error(503))
     instance = stage.cls(primary, groq_client=wrapper(secondary))
     assert_success(stage, run_stage(stage, instance))
-    assert len(primary.calls) == 3 and not secondary.calls
+    assert len(primary.calls) == len(secondary.calls) == 1
     assert all(call["config"].http_options.retry_options.attempts == 1 for call in primary.calls)
 
 
 def test_shared_cooldown_skips_gemini_across_all_three_stages():
-    primary = Gemini(api_error(429))
+    primary = Gemini()
     secondary = GroqSDK(*(json.dumps(PAYLOADS[item[0]]) for item in STAGES))
     groq = wrapper(secondary)
+    failover._TEXT_COOLDOWN.open(
+        "shared-text-model", f"injected-client:{id(primary)}", 45,
+    )
     for name, module, cls, timeout_error, temperature in STAGES:
         stage = SimpleNamespace(name=name)
         instance = cls(primary, model="shared-text-model", groq_client=groq)
         assert_success(stage, run_stage(stage, instance))
         assert instance.client is primary
-    assert len(primary.calls) == 1 and len(secondary.calls) == 3
+    assert not primary.calls and len(secondary.calls) == 3
 
 
 @pytest.mark.parametrize("different", ["model", "credential"])
 def test_cooldown_does_not_skip_unrelated_gemini_configuration(stage, different):
-    primary, secondary = Gemini(api_error(429), stage.text), GroqSDK(stage.text)
+    primary, secondary = Gemini(api_error(429), stage.text), GroqSDK(
+        api_error(503), api_error(503),
+    )
     groq = wrapper(secondary)
     first = stage.cls(primary, model="first-model", groq_client=groq)
-    assert_success(stage, run_stage(stage, first))
+    assert_degraded(stage, run_stage(stage, first))
     other_primary = primary if different == "model" else Gemini(stage.text)
     model = "other-model" if different == "model" else "first-model"
     other = stage.cls(other_primary, model=model, groq_client=groq)
     assert_success(stage, run_stage(stage, other))
-    assert len(secondary.calls) == 1
+    assert len(secondary.calls) == 2
     assert len(other_primary.calls) == (2 if different == "model" else 1)
 
 
@@ -242,7 +247,7 @@ def test_both_providers_absent_retain_current_unavailable_behavior(stage):
     instance = stage.cls()
     assert instance.available is False and instance.client is None
     assert_degraded(stage, run_stage(stage, instance))
-    with pytest.raises(RuntimeError, match="No Gemini client configured"):
+    with pytest.raises(RuntimeError, match="No text provider configured"):
         instance._generate_with_timeout("prompt")
 
 
@@ -257,12 +262,15 @@ def test_disabled_groq_does_not_make_injected_sdk_available(stage):
 @pytest.mark.parametrize("payload", ["invalid JSON", '{"wrong": "schema"}'])
 @pytest.mark.parametrize("provider", ["gemini", "groq"])
 def test_invalid_provider_output_uses_existing_stage_validation(stage, payload, provider):
-    primary = Gemini(payload if provider == "gemini" else api_error(429))
-    secondary = GroqSDK(payload) if provider == "groq" else GroqSDK()
+    primary = Gemini(payload if provider == "gemini" else stage.text)
+    secondary = GroqSDK(api_error(503) if provider == "gemini" else payload)
     instance = stage.cls(primary, groq_client=wrapper(secondary))
-    assert_degraded(stage, run_stage(stage, instance))
+    if provider == "groq":
+        assert_success(stage, run_stage(stage, instance))
+    else:
+        assert_degraded(stage, run_stage(stage, instance))
     assert len(primary.calls) == 1
-    assert len(secondary.calls) == (1 if provider == "groq" else 0)
+    assert len(secondary.calls) == 1
 
 
 @pytest.mark.parametrize("code,attempts", [(429, 1), (503, 3)])
@@ -275,11 +283,11 @@ def test_both_provider_failure_preserves_stage_fallback_and_never_loops(stage, c
 
 
 @pytest.mark.parametrize("error", [api_error(401), api_error(400), ValueError("invalid arguments")])
-def test_permanent_gemini_errors_do_not_dispatch_groq(stage, error):
-    primary, secondary = Gemini(error), GroqSDK()
+def test_permanent_gemini_fallback_errors_degrade_after_groq_failure(stage, error):
+    primary, secondary = Gemini(error), GroqSDK(api_error(503))
     instance = stage.cls(primary, groq_client=wrapper(secondary))
     assert_degraded(stage, run_stage(stage, instance))
-    assert len(primary.calls) == 1 and not secondary.calls
+    assert len(primary.calls) == len(secondary.calls) == 1
 
 
 @pytest.mark.parametrize("groq_only", [False, True])
@@ -305,28 +313,27 @@ def test_retries_and_fallback_share_absolute_stage_budget(stage, monkeypatch):
 
     clock = Clock()
 
-    def first():
+    def groq_failure():
         clock.now += 4
         return api_error(503)
 
-    def second():
+    def gemini_retry():
         clock.now += 0.5
-        return api_error(429)
+        return api_error(503)
 
-    primary, secondary = Gemini(first, second), GroqSDK(stage.text)
-    instance = stage.cls(primary, timeout=10, groq_client=wrapper(secondary))
+    primary, secondary = Gemini(gemini_retry, stage.text), GroqSDK(groq_failure)
+    instance = stage.cls(primary, timeout=20, groq_client=wrapper(secondary))
     monkeypatch.setattr(stage.module, "time", SimpleNamespace(monotonic=clock))
     instance._failover.clock = clock
     instance._failover.cooldown = failover.GeminiTextCooldown(clock=clock)
     assert_success(stage, run_stage(stage, instance))
-    assert [call["config"].http_options.timeout for call in primary.calls] == [5000, 1000]
-    assert secondary.calls[0]["timeout"] == 5.5
+    assert [call["config"].http_options.timeout for call in primary.calls] == [16000, 15500]
+    assert secondary.calls[0]["timeout"] == 10
 
 
-@pytest.mark.parametrize("groq_only", [False, True])
-def test_timed_out_worker_cannot_start_later_provider_calls(stage, groq_only, monkeypatch):
-    primary, secondary = Gemini(stage.text), GroqSDK(stage.text)
-    instance = stage.cls(None if groq_only else primary, timeout=10, groq_client=wrapper(secondary))
+def test_timed_out_gemini_worker_cannot_start_later_provider_calls(stage, monkeypatch):
+    primary, secondary = Gemini(stage.text), GroqSDK(api_error(503))
+    instance = stage.cls(primary, timeout=20, groq_client=wrapper(secondary, enabled=False))
     original = instance._client_generate
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
 
@@ -360,8 +367,8 @@ def test_inflight_gemini_failure_after_stage_timeout_cannot_hand_off(stage, monk
         release.wait()
         return api_error(429)
 
-    primary, secondary = Gemini(late_failure), GroqSDK(stage.text)
-    instance = stage.cls(primary, timeout=10, groq_client=wrapper(secondary))
+    primary, secondary = Gemini(late_failure), GroqSDK(api_error(503))
+    instance = stage.cls(primary, timeout=20, groq_client=wrapper(secondary))
     original = instance._client_generate
 
     def generate(prompt):
@@ -380,7 +387,7 @@ def test_inflight_gemini_failure_after_stage_timeout_cannot_hand_off(stage, monk
     finally:
         release.set()
         assert finished.wait(2)
-    assert len(primary.calls) == 1 and not secondary.calls
+    assert len(primary.calls) == len(secondary.calls) == 1
 
 
 def test_groq_only_short_deadline_does_not_get_clamped_up(stage):

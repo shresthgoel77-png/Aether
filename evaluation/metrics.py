@@ -50,10 +50,22 @@ import json
 import os
 import re
 import threading
+import time
 from typing import Any
 
+from failover import (
+    FailoverCancelled,
+    FailoverDeadlineExceeded,
+    GeminiTextFailover,
+    MIN_GEMINI_TIMEOUT_SECONDS,
+    configured_timeout_seconds,
+)
+from groq_client import GroqClientWrapper, MIN_TIMEOUT_SECONDS
+
 JUDGE_MODEL = os.getenv("JUDGE_MODEL", "gemini-3-flash-preview")
-JUDGE_TIMEOUT_SECONDS = float(os.getenv("JUDGE_TIMEOUT_SECONDS", "30"))
+JUDGE_TIMEOUT_SECONDS = configured_timeout_seconds(
+    "JUDGE_TIMEOUT_SECONDS", 30, minimum=MIN_GEMINI_TIMEOUT_SECONDS + MIN_TIMEOUT_SECONDS
+)
 
 JUDGE_AVAILABLE_KEYS = ("correctness", "groundedness", "citation_correctness")
 
@@ -366,7 +378,7 @@ def build_judge_prompt(
 
 
 class LLMJudge:
-    """Structured Gemini judge scoring correctness/groundedness/citations.
+    """Structured Groq-first judge scoring correctness/groundedness/citations.
 
     Follows the same client-plus-threaded-timeout pattern used by the reranker
     and verifier. ``judge`` never raises; any failure, timeout, empty response,
@@ -381,10 +393,16 @@ class LLMJudge:
         *,
         model: str | None = None,
         timeout: float | None = None,
+        groq_client: GroqClientWrapper | None = None,
     ) -> None:
         self.model = model or JUDGE_MODEL
         self.timeout = timeout if timeout is not None else JUDGE_TIMEOUT_SECONDS
         api_key = os.getenv("GOOGLE_API_KEY", "")
+        self._credential_context = (
+            f"injected-client:{id(client)}" if client is not None else f"api-key:{api_key}"
+        )
+        self._failover = GeminiTextFailover(groq_client=groq_client)
+        self._generation_context = threading.local()
         if client is not None:
             self.client = client
         elif api_key:
@@ -400,7 +418,9 @@ class LLMJudge:
 
     @property
     def available(self) -> bool:
-        return self.client is not None
+        return self.client is not None or (
+            self._failover.groq.enabled and self._failover.groq.available
+        )
 
     def judge(
         self,
@@ -432,7 +452,7 @@ class LLMJudge:
         if not self.available:
             return {
                 **default,
-                "reason": f"Judge unavailable ({self.model}); judgment not run.",
+                "reason": "Judge unavailable; judgment not run.",
             }
         if not answer or not answer.strip():
             return {
@@ -493,35 +513,89 @@ class LLMJudge:
         }
 
     def _generate_with_timeout(self, prompt: str) -> str:
-        if self.client is None:
-            raise RuntimeError("No Gemini client configured for judgment.")
+        if not self.available:
+            raise RuntimeError("No text provider configured for judgment.")
         result: dict[str, Any] = {}
+        deadline = time.monotonic() + self.timeout
+        cancel_event = threading.Event()
 
         def run() -> None:
+            self._generation_context.deadline = deadline
+            self._generation_context.cancel_event = cancel_event
             try:
                 result["value"] = self._client_generate(prompt)
             except Exception as exc:  # noqa: BLE001 - surfaced to the caller
                 result["error"] = exc
+            finally:
+                del self._generation_context.deadline
+                del self._generation_context.cancel_event
 
         worker = threading.Thread(target=run, name="judge-generate", daemon=True)
         worker.start()
-        worker.join(self.timeout)
-        if worker.is_alive():
+        worker.join(max(0, deadline - time.monotonic()))
+        if worker.is_alive() or time.monotonic() >= deadline:
+            cancel_event.set()
             raise JudgeTimeoutError(f"Judge request exceeded {self.timeout}s timeout.")
         if "error" in result:
+            if isinstance(result["error"], (FailoverDeadlineExceeded, FailoverCancelled)):
+                raise JudgeTimeoutError(f"Judge request exceeded {self.timeout}s timeout.") from result["error"]
             raise result["error"]
         return result["value"]
 
     def _client_generate(self, prompt: str) -> str:
         from google.genai import types
 
-        response = self.client.models.generate_content(
+        deadline = getattr(self._generation_context, "deadline", time.monotonic() + self.timeout)
+        cancel_event = getattr(self._generation_context, "cancel_event", None)
+
+        def remaining_time() -> float:
+            if cancel_event is not None and cancel_event.is_set():
+                raise FailoverCancelled("Judgment cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise FailoverDeadlineExceeded("Judgment deadline exceeded")
+            return remaining
+
+        def gemini_generate(*, timeout: float) -> str:
+            if self.client is None:
+                raise RuntimeError("Gemini is not configured for judgment.")
+            request_timeout_ms = int(min(timeout, remaining_time()) * 1000)
+            if request_timeout_ms < MIN_GEMINI_TIMEOUT_SECONDS * 1000:
+                raise FailoverDeadlineExceeded(
+                    "Insufficient time for Gemini's minimum 10-second request timeout."
+                )
+            response = self.client.models.generate_content(
+                model=self.model,
+                contents=[prompt],
+                config=types.GenerateContentConfig(
+                    temperature=0.0,
+                    response_mime_type="application/json",
+                    response_schema=JUDGE_RESPONSE_SCHEMA,
+                    http_options=types.HttpOptions(
+                        timeout=request_timeout_ms,
+                        retry_options=types.HttpRetryOptions(attempts=1),
+                    ),
+                ),
+            )
+            return _extract_response_text(response).strip()
+
+        def valid_judge_output(text: str) -> bool:
+            return validate_judge_output(_extract_json(text))[0] is not None
+
+        return self._failover.generate_text(
+            gemini_generate,
+            prompt=prompt,
             model=self.model,
-            contents=[prompt],
-            config=types.GenerateContentConfig(
-                temperature=0.0,
-                response_mime_type="application/json",
-                response_schema=JUDGE_RESPONSE_SCHEMA,
-            ),
+            credential_context=self._credential_context,
+            timeout=self.timeout,
+            deadline=deadline,
+            cancel_event=cancel_event,
+            stage="judge",
+            groq_options={
+                "json_mode": True,
+                "schema": JUDGE_RESPONSE_SCHEMA,
+                "temperature": 0.0,
+            },
+            primary_provider="groq",
+            output_validator=valid_judge_output,
         )
-        return _extract_response_text(response).strip()

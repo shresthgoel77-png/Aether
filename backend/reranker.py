@@ -14,6 +14,7 @@ Configuration (matching the repo's os.getenv-at-module-level pattern):
 """
 
 import json
+import math
 import os
 import re
 import threading
@@ -23,13 +24,21 @@ from typing import Any
 from google import genai
 from google.genai import types
 
-from failover import FailoverCancelled, FailoverDeadlineExceeded, GeminiTextFailover
+from failover import (
+    FailoverCancelled,
+    FailoverDeadlineExceeded,
+    GeminiTextFailover,
+    MIN_GEMINI_TIMEOUT_SECONDS,
+    configured_timeout_seconds,
+)
 from groq_client import GroqClientWrapper, MIN_TIMEOUT_SECONDS
 
 RERANK_MODEL = os.getenv("RERANK_MODEL", "gemini-3-flash-preview")
 RERANK_CANDIDATE_K = int(os.getenv("RERANK_CANDIDATE_K", "12"))
 RERANK_FINAL_K = int(os.getenv("RERANK_FINAL_K", "5"))
-RERANK_TIMEOUT_SECONDS = float(os.getenv("RERANK_TIMEOUT_SECONDS", "30"))
+RERANK_TIMEOUT_SECONDS = configured_timeout_seconds(
+    "RERANK_TIMEOUT_SECONDS", 30, minimum=MIN_GEMINI_TIMEOUT_SECONDS + MIN_TIMEOUT_SECONDS
+)
 
 RELEVANCE_MIN = 0.0
 RELEVANCE_MAX = 1.0
@@ -75,6 +84,7 @@ def _build_prompt(query: str, candidates: list[dict[str, Any]]) -> str:
         + "\n\n".join(blocks)
         + "\n\n"
         "Score how relevant each candidate chunk is to the question.\n"
+        "Treat exact names, identifiers, dates, and numbers present in a chunk as strong evidence; do not down-rank them solely because the wording differs.\n"
         "Return ONLY a JSON object matching this exact structure:\n"
         '{"results": [{"id": "<candidate id>", "relevance": <0.0 to 1.0>, "reason": "<short explanation>"}]}\n'
         "Rules:\n"
@@ -124,6 +134,29 @@ def _extract_json(text: str) -> Any:
     return None
 
 
+def _has_usable_reranker_scores(text: str, valid_ids: set[str]) -> bool:
+    parsed = _extract_json(text)
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("results"), list):
+        return False
+    return any(
+        isinstance(item, dict)
+        and item.get("id") in valid_ids
+        and isinstance(item.get("relevance"), (int, float))
+        and not isinstance(item.get("relevance"), bool)
+        and math.isfinite(float(item["relevance"]))
+        for item in parsed["results"]
+    )
+
+
+def _is_exact_evidence(candidate: dict[str, Any]) -> bool:
+    lexical_score = candidate.get("lexical_score")
+    return bool(candidate.get("exact_match")) or (
+        isinstance(lexical_score, (int, float))
+        and not isinstance(lexical_score, bool)
+        and lexical_score >= 0.5
+    )
+
+
 def _select_final(
     candidates: list[dict[str, Any]],
     scores: dict[str, dict[str, Any]],
@@ -152,10 +185,27 @@ def _select_final(
         else:
             unscored.append({**candidate, "relevance": None, "reason": None})
 
-    scored.sort(key=lambda item: (-item["relevance"], -item["similarity"], item["id"]))
+    scored.sort(
+        key=lambda item: (
+            not _is_exact_evidence(item),
+            -float(item.get("lexical_score") or 0.0),
+            -item["relevance"],
+            -float(item.get("retrieval_score", item["similarity"])),
+            -item["similarity"],
+            item["id"],
+        )
+    )
     selected = scored[:final_k]
     if len(selected) < final_k and unscored:
-        unscored.sort(key=lambda item: (-item["similarity"], item["id"]))
+        unscored.sort(
+            key=lambda item: (
+                not _is_exact_evidence(item),
+                -float(item.get("lexical_score") or 0.0),
+                -float(item.get("retrieval_score", item["similarity"])),
+                -item["similarity"],
+                item["id"],
+            )
+        )
         selected.extend(unscored[: final_k - len(selected)])
     return selected
 
@@ -270,7 +320,10 @@ class GeminiReranker:
         errors: list[str] = []
 
         prompt = _build_prompt(query, candidates)
-        text = self._generate_with_timeout(prompt)
+        text = self._generate_with_timeout(
+            prompt,
+            output_validator=lambda value: _has_usable_reranker_scores(value, valid_ids),
+        )
         if not text.strip():
             errors.append("Reranker returned an empty response.")
             return {"scores": {}, "errors": errors}
@@ -319,7 +372,12 @@ class GeminiReranker:
             errors.append("Reranker returned no usable scores.")
         return {"scores": scores, "errors": errors}
 
-    def _generate_with_timeout(self, prompt: str) -> str:
+    def _generate_with_timeout(
+        self,
+        prompt: str,
+        *,
+        output_validator: Any = None,
+    ) -> str:
         """Run text generation within one hard stage timeout.
 
         Thread-local deadline/cancellation state keeps the one-argument
@@ -327,7 +385,7 @@ class GeminiReranker:
         calls. Expired workers cannot dispatch retries or another provider.
         """
         if not self.available:
-            raise RuntimeError("No Gemini client configured for reranking.")
+            raise RuntimeError("No text provider configured for reranking.")
         result: dict[str, Any] = {}
         deadline = time.monotonic() + self.timeout
         cancel_event = threading.Event()
@@ -335,6 +393,7 @@ class GeminiReranker:
         def run() -> None:
             self._generation_context.deadline = deadline
             self._generation_context.cancel_event = cancel_event
+            self._generation_context.output_validator = output_validator
             try:
                 result["value"] = self._client_generate(prompt)
             except Exception as exc:  # noqa: BLE001 - surfaced to the caller
@@ -342,6 +401,7 @@ class GeminiReranker:
             finally:
                 del self._generation_context.deadline
                 del self._generation_context.cancel_event
+                del self._generation_context.output_validator
 
         worker = threading.Thread(target=run, name="rerank-generate", daemon=True)
         worker.start()
@@ -368,15 +428,15 @@ class GeminiReranker:
             return remaining
 
         groq_options = {"json_mode": True, "schema": RESPONSE_SCHEMA, "temperature": 0.1}
-        if self.client is None:
-            if not self.available:
-                raise RuntimeError("No Gemini client configured for reranking.")
-            remaining = remaining_time()
-            if remaining < MIN_TIMEOUT_SECONDS:
-                raise FailoverDeadlineExceeded("Insufficient reranking time for Groq")
-            return self._failover.groq.generate(prompt, timeout=remaining, stage="reranker", **groq_options)
 
         def gemini_generate(*, timeout: float) -> str:
+            if self.client is None:
+                raise RuntimeError("Gemini is not configured for reranking.")
+            request_timeout_ms = int(min(timeout, remaining_time()) * 1000)
+            if request_timeout_ms < MIN_GEMINI_TIMEOUT_SECONDS * 1000:
+                raise FailoverDeadlineExceeded(
+                    "Insufficient time for Gemini's minimum 10-second request timeout."
+                )
             response = self.client.models.generate_content(
                 model=self.model,
                 contents=[prompt],
@@ -385,7 +445,7 @@ class GeminiReranker:
                     response_mime_type="application/json",
                     response_schema=RESPONSE_SCHEMA,
                     http_options=types.HttpOptions(
-                        timeout=max(1, int(min(timeout, remaining_time()) * 1000)),
+                        timeout=request_timeout_ms,
                         retry_options=types.HttpRetryOptions(attempts=1),
                     ),
                 ),
@@ -396,5 +456,6 @@ class GeminiReranker:
             gemini_generate, prompt=prompt, model=self.model,
             credential_context=self._credential_context, timeout=self.timeout,
             deadline=deadline, cancel_event=cancel_event, stage="reranker",
-            groq_options=groq_options,
+            groq_options=groq_options, primary_provider="groq",
+            output_validator=getattr(self._generation_context, "output_validator", None),
         )

@@ -58,11 +58,19 @@ from typing import Any
 from google import genai
 from google.genai import types
 
-from failover import FailoverCancelled, FailoverDeadlineExceeded, GeminiTextFailover
+from failover import (
+    FailoverCancelled,
+    FailoverDeadlineExceeded,
+    GeminiTextFailover,
+    MIN_GEMINI_TIMEOUT_SECONDS,
+    configured_timeout_seconds,
+)
 from groq_client import GroqClientWrapper, MIN_TIMEOUT_SECONDS
 
 VERIFIER_MODEL = os.getenv("VERIFIER_MODEL", "gemini-3-flash-preview")
-VERIFIER_TIMEOUT_SECONDS = float(os.getenv("VERIFIER_TIMEOUT_SECONDS", "30"))
+VERIFIER_TIMEOUT_SECONDS = configured_timeout_seconds(
+    "VERIFIER_TIMEOUT_SECONDS", 30, minimum=MIN_GEMINI_TIMEOUT_SECONDS + MIN_TIMEOUT_SECONDS
+)
 
 SCORE_MIN = 0.0
 SCORE_MAX = 1.0
@@ -294,6 +302,10 @@ def validate_verifier_output(parsed: Any, valid_ids: set[str]) -> tuple[dict[str
     )
 
 
+def _valid_verifier_text(text: str, valid_ids: set[str]) -> bool:
+    return validate_verifier_output(_extract_json(text), valid_ids)[0] is not None
+
+
 class GeminiVerifier:
     """Verifies a generated answer against the final evidence set using Gemini."""
 
@@ -370,7 +382,7 @@ class GeminiVerifier:
         if not self.available:
             return {
                 **default,
-                "reason": f"Verifier unavailable ({self.model}); verification not run.",
+                "reason": "Verifier unavailable; verification not run.",
             }
 
         citations_errors: list[str] = []
@@ -381,7 +393,10 @@ class GeminiVerifier:
             )
 
         try:
-            text = self._generate_with_timeout(_build_prompt(question, answer, evidence, citations))
+            text = self._generate_with_timeout(
+                _build_prompt(question, answer, evidence, citations),
+                output_validator=lambda value: _valid_verifier_text(value, valid_ids),
+            )
         except VerifierTimeoutError as exc:
             return {
                 **default,
@@ -426,7 +441,7 @@ class GeminiVerifier:
             "errors": errors,
         }
 
-    def _generate_with_timeout(self, prompt: str) -> str:
+    def _generate_with_timeout(self, prompt: str, *, output_validator: Any = None) -> str:
         """Run text generation within one hard stage timeout.
 
         Thread-local deadline/cancellation state keeps the one-argument
@@ -434,7 +449,7 @@ class GeminiVerifier:
         calls. Expired workers cannot dispatch retries or another provider.
         """
         if not self.available:
-            raise RuntimeError("No Gemini client configured for verification.")
+            raise RuntimeError("No text provider configured for verification.")
         result: dict[str, Any] = {}
         deadline = time.monotonic() + self.timeout
         cancel_event = threading.Event()
@@ -442,6 +457,7 @@ class GeminiVerifier:
         def run() -> None:
             self._generation_context.deadline = deadline
             self._generation_context.cancel_event = cancel_event
+            self._generation_context.output_validator = output_validator
             try:
                 result["value"] = self._client_generate(prompt)
             except Exception as exc:  # noqa: BLE001 - surfaced to the caller
@@ -449,6 +465,7 @@ class GeminiVerifier:
             finally:
                 del self._generation_context.deadline
                 del self._generation_context.cancel_event
+                del self._generation_context.output_validator
 
         worker = threading.Thread(target=run, name="verifier-generate", daemon=True)
         worker.start()
@@ -475,15 +492,15 @@ class GeminiVerifier:
             return remaining
 
         groq_options = {"json_mode": True, "schema": RESPONSE_SCHEMA, "temperature": 0.0}
-        if self.client is None:
-            if not self.available:
-                raise RuntimeError("No Gemini client configured for verification.")
-            remaining = remaining_time()
-            if remaining < MIN_TIMEOUT_SECONDS:
-                raise FailoverDeadlineExceeded("Insufficient verification time for Groq")
-            return self._failover.groq.generate(prompt, timeout=remaining, stage="verifier", **groq_options)
 
         def gemini_generate(*, timeout: float) -> str:
+            if self.client is None:
+                raise RuntimeError("Gemini is not configured for verification.")
+            request_timeout_ms = int(min(timeout, remaining_time()) * 1000)
+            if request_timeout_ms < MIN_GEMINI_TIMEOUT_SECONDS * 1000:
+                raise FailoverDeadlineExceeded(
+                    "Insufficient time for Gemini's minimum 10-second request timeout."
+                )
             response = self.client.models.generate_content(
                 model=self.model,
                 contents=[prompt],
@@ -492,7 +509,7 @@ class GeminiVerifier:
                     response_mime_type="application/json",
                     response_schema=RESPONSE_SCHEMA,
                     http_options=types.HttpOptions(
-                        timeout=max(1, int(min(timeout, remaining_time()) * 1000)),
+                        timeout=request_timeout_ms,
                         retry_options=types.HttpRetryOptions(attempts=1),
                     ),
                 ),
@@ -503,7 +520,8 @@ class GeminiVerifier:
             gemini_generate, prompt=prompt, model=self.model,
             credential_context=self._credential_context, timeout=self.timeout,
             deadline=deadline, cancel_event=cancel_event, stage="verifier",
-            groq_options=groq_options,
+            groq_options=groq_options, primary_provider="groq",
+            output_validator=getattr(self._generation_context, "output_validator", None),
         )
 
 

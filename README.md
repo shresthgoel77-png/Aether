@@ -1,13 +1,11 @@
 # Aether
 
-A multimodal RAG app built with Gemini Embedding 2 and Google ADK. Add text, URLs, PDFs, images, audio, or video; ask a question; and get a grounded answer with citations, a pipeline trace, and a 3D embedding view.
-
-The UI includes a 3D embedding view for inspecting the search space. Each source appears as one point. When you ask a question, the query is projected into the same space and the cited sources are highlighted.
+A multimodal RAG app built with Gemini Embedding 2 and Google ADK. Add text, URLs, PDFs, images, audio, or video; ask a question in the expanded Q&A workspace; and get an evidence-grounded answer with citations and a pipeline trace.
 
 ## Tech Stack
 
 - **Python (FastAPI)**: High-performance backend orchestration and API layer.
-- **TypeScript (React + Vite)**: Modern, responsive frontend featuring recent UI improvements and a consistent header navigation bar.
+- **TypeScript (React + Vite)**: Responsive Q&A workspace with indexed sources, agent trace, citations, and evaluations.
 - **ChromaDB**: Local, persistent vector database for storing and querying multimodal chunks seamlessly across restarts.
 - **Gemini Embedding 2**: 768-dimensional embeddings for sources and queries.
 - **Google ADK**: Agentic framework orchestrating grounded generative answers based on retrieved evidence.
@@ -15,13 +13,12 @@ The UI includes a 3D embedding view for inspecting the search space. Each source
 ## What It Does
 
 - Adds and removes multimodal sources from a fully integrated, local persistent ChromaDB index.
-- Offers an enhanced frontend with significant UI improvements, including a new header navigation bar allowing seamless switching between Q&A, citations, traces, 3D embeddings, and evaluations.
+- Provides an expanded central Q&A workspace alongside indexed sources, agent trace, citations, and evaluations.
 - Uses Gemini Embedding 2 for source and query embeddings (768 dimensions).
-- Requires `GOOGLE_API_KEY`; there are no local embedding or answer fallbacks.
-- Classifies each question (STANDARD / COMPLEX / MULTI_HOP), retrieves candidates, reranks with Gemini, generates a grounded answer via a Google ADK agent, and runs a heuristic grounding check.
-- Every Gemini-dependent stage degrades explicitly: reranker/router/verifier failures fall back or are marked unavailable, never silently.
+- Requires `GOOGLE_API_KEY` for embeddings and ingestion. Text-only LLM stages prefer Groq when `GROQ_API_KEY` is configured and fall back to Gemini; answer synthesis retains the Google ADK path as its fallback.
+- Classifies each question (STANDARD / COMPLEX / MULTI_HOP), retrieves candidates, reranks evidence, generates an answer from the selected evidence, and runs a grounding check.
+- Provider failures, invalid structured output, and insufficient evidence are handled explicitly.
 - Shows citations separately from the answer text so citation IDs do not clutter the response.
-- Projects source and query vectors into a 3D PCA view for inspection.
 - Ships a robust, verified evaluation pipeline and a fixed 25-question benchmark with retrieval metrics, an LLM judge, and a baseline-vs-improved comparison, all viewable in the UI.
 
 ## Architecture
@@ -126,8 +123,8 @@ VITE_API_URL=http://localhost:8897 npm run dev -- --port 5177
 
 | Method | Endpoint | Description |
 | --- | --- | --- |
-| `GET` | `/health` | Status, ADK availability, provider, dimensions, source/chunk counts, storage state |
-| `GET` | `/space` | Current sources, projected points, event trail, projection metadata |
+| `GET` | `/health` | Status, ADK availability, provider, dimensions, source/chunk counts, effective router timeout, storage state |
+| `GET` | `/space` | Current sources, event trail, and embedding metadata |
 | `GET` | `/evaluation/summary` | Read-only summary of stored benchmark + latest run + latest comparison (never recomputes; `null` fields with notes when data is missing/malformed) |
 | `POST` | `/sources/text` | Add a text source. Body: `{title, text, modality: "text"}` |
 | `POST` | `/sources/url` | Fetch and index a public URL. Body: `{url, title?}` |
@@ -141,49 +138,62 @@ Every variable the system actually reads (confirmed by inspection):
 
 | Variable | Default | Used by |
 | --- | --- | --- |
-| `GOOGLE_API_KEY` | (none — required) | Embeddings, ADK answers, router, reranker, verifier, judge. Without it the backend reports `setup_required` and ingestion/answering fail with an explicit error |
+| `GOOGLE_API_KEY` | (none — required for embeddings) | Gemini Embedding 2, PDF OCR fallback, and Gemini/ADK text fallback |
+| `GROQ_API_KEY` | (none) | Enables Groq as the primary text provider; without it text stages use Gemini |
+| `GROQ_FAILOVER_ENABLED` | (unset; enabled when `GROQ_API_KEY` is set) | Explicitly disable Groq with `false` or enable it with `true` |
+| `GROQ_ROUTER_MODEL` | `openai/gpt-oss-120b` | Groq router model |
+| `GROQ_RERANKER_MODEL` | `openai/gpt-oss-120b` | Groq reranker model |
+| `GROQ_VERIFIER_MODEL` | `openai/gpt-oss-120b` | Groq grounding-verifier model |
+| `GROQ_GENERATION_MODEL` | `openai/gpt-oss-120b` | Groq answer model |
+| `GROQ_JUDGE_MODEL` | `openai/gpt-oss-120b` | Groq evaluation-judge model |
 | `CHROMA_PERSIST_DIRECTORY` | `backend/chroma_db` | Persistent Chroma storage; survives restarts |
 | `PORT` | `8897` | Backend listen port (`python server.py`) |
 | `ALLOWED_ORIGINS` | `http://localhost:5177,http://127.0.0.1:5177` | CORS allowlist |
 | `ALLOW_PRIVATE_URLS` | (unset) | Set to `true` to allow URL ingestion of localhost/private IPs |
-| `GEMINI_HTTP_TIMEOUT_MS` | `60000` | Shared SDK-level HTTP timeout (backstop; stage timeouts below fire first) |
-| `ROUTER_MODEL` | `gemini-3-flash-preview` | Router model |
-| `ROUTER_TIMEOUT_SECONDS` | `15` | Router wall-clock timeout → STANDARD fallback |
+| `GEMINI_HTTP_TIMEOUT_MS` | `60000` | Shared SDK-level HTTP timeout; values below 11,000 ms are raised to the provider-safe minimum |
+| `GEMINI_FALLBACK_RESERVE_SECONDS` | `10` | Minimum time reserved for a Gemini fallback after Groq |
+| `PDF_TEXT_EXTRACTION_MODEL` | `gemini-3-flash-preview` | Gemini multimodal extraction model for scanned/image-only PDF pages |
+| `ANSWER_GENERATION_TIMEOUT_SECONDS` | `60` (minimum effective 11) | Shared deadline for direct Groq synthesis and the Gemini/ADK fallback |
+| `ROUTER_MODEL` | `gemini-3-flash-preview` | Gemini router fallback model |
+| `ROUTER_TIMEOUT_SECONDS` | `15` (minimum effective 11) | Router wall-clock timeout → STANDARD fallback; health reports the effective value |
 | `ROUTER_COMPLEX_CANDIDATE_K` | `24` | Candidates retrieved for COMPLEX |
 | `ROUTER_MULTIHOP_CANDIDATE_K` | `12` | Candidates retrieved per subquery for MULTI_HOP |
 | `ROUTER_RELEVANCE_THRESHOLD` | `0.15` | Minimum effective evidence score; below it → insufficient-evidence path |
-| `RERANK_MODEL` | `gemini-3-flash-preview` | Reranker model |
+| `RERANK_MODEL` | `gemini-3-flash-preview` | Gemini reranker fallback model |
 | `RERANK_CANDIDATE_K` | `12` | Candidates retrieved for STANDARD |
 | `RERANK_FINAL_K` | `5` | Final evidence items passed to generation; also the default `top_k` for `/ask` |
 | `RERANK_TIMEOUT_SECONDS` | `30` | Rerank wall-clock timeout → similarity fallback |
-| `VERIFIER_MODEL` | `gemini-3-flash-preview` | Verifier model |
+| `VERIFIER_MODEL` | `gemini-3-flash-preview` | Gemini verifier fallback model |
 | `VERIFIER_TIMEOUT_SECONDS` | `30` | Verification wall-clock timeout → `verification_unavailable` |
-| `JUDGE_MODEL` | `gemini-3-flash-preview` | Eval LLM-judge model |
+| `JUDGE_MODEL` | `gemini-3-flash-preview` | Gemini evaluation-judge fallback model |
 | `JUDGE_TIMEOUT_SECONDS` | `30` | Judge wall-clock timeout → `unavailable` (never zero) |
 | `VITE_API_URL` | `http://localhost:8897` | Frontend → backend URL |
 
-Fixed (not configurable): embedding model `gemini-embedding-2`, 768 dimensions, text chunking 170 words with 35-word overlap, ADK agent model `gemini-3-flash-preview` (temperature 0.25, 900 max output tokens).
+Fixed (not configurable): embedding model `gemini-embedding-2`, 768 dimensions, text chunking 170 words with 35-word overlap, and ADK agent model `gemini-3-flash-preview`.
 
 ## Ingestion
 
 - **Text** (`POST /sources/text`): chunked (170 words / 35 overlap), each chunk embedded with the retrieval-document prefix. Empty text is rejected.
-- **URL** (`POST /sources/url`): fetched server-side (20 s timeout), scripts/nav stripped, first 12,000 chars embedded as a `url`-modality source. Localhost/private IPs are blocked unless `ALLOW_PRIVATE_URLS=true`.
-- **File** (`POST /sources/file`): modality derived from MIME type (pdf/image/audio/video). Small files embed inline; large/video/audio go through the Gemini File API (polled up to 90 s) and the uploaded file is deleted afterwards. The media embedding is blended with a text-annotation embedding. Uploads over 120 MB are rejected. Media processing runs in a threadpool so the event loop is not blocked.
+- **URL** (`POST /sources/url`): fetched server-side (20 s timeout), scripts/nav stripped, and the full extracted page text is chunked as a `url`-modality source. Localhost/private IPs are blocked unless `ALLOW_PRIVATE_URLS=true`.
+- **PDF** (`POST /sources/file`): `pypdf` extracts text page by page; scanned/image-only pages are sent to Gemini multimodal extraction. Each text chunk is embedded with Gemini Embedding 2 and retains its page number. A PDF that yields no readable text fails explicitly instead of indexing its filename or notes as document evidence.
+- **Other files** (`POST /sources/file`): image/audio/video use Gemini Embedding 2 multimodal embeddings plus the supplied notes. Large/video/audio files go through the Gemini File API (polled up to 90 s) and the uploaded file is deleted afterwards. Uploads over 120 MB are rejected.
 - Source identity is deterministic (SHA-256 of kind + title + content), so re-ingesting the same source **upserts** (replaces chunks, keeps `created_at`) instead of creating duplicates.
 - Embeddings persist in `CHROMA_PERSIST_DIRECTORY` and are reloaded on restart — no re-ingestion needed.
+- Re-uploading an older PDF with the same title, bytes, and notes replaces its legacy annotation-only chunks with extracted page text while keeping the deterministic source ID.
 
 ## Retrieval
 
-- `retrieve_candidates(query, candidate_k)` embeds the query and returns up to `candidate_k` **chunk-level** candidates with `similarity = 1 − cosine_distance`, plus the query point and space snapshot for the 3D view.
+- `retrieve_candidates(query, candidate_k)` embeds the query, combines vector and lexical rankings with reciprocal-rank fusion, and returns up to `candidate_k` **chunk-level** candidates with their vector similarity, lexical score, and exact-match marker.
 - `candidate_k` depends on the routed strategy: 12 (STANDARD), 24 (COMPLEX), 12 per subquery (MULTI_HOP). `final_k = min(top_k, candidate_k)`.
-- `search()` (used by the ADK agent's `retrieve_relevant_context` tool) is the same search collapsed to one best chunk per source.
+- Exact textual matches (including names and identifiers) are retained through reranking and can satisfy the evidence threshold even if the semantic reranker scores them low.
+- `search()` is the same hybrid ranking collapsed to one best chunk per source.
 
 ## Reranking
 
-- The reranker scores only the candidate set it is handed (never re-queries Chroma) via one structured Gemini call (`{results: [{id, relevance 0–1, reason}]}`).
+- The reranker scores only the candidate set it is handed (never re-queries Chroma) via one structured Groq call with Gemini fallback (`{results: [{id, relevance 0–1, reason}]}`).
 - Validation: unknown chunk ids discarded, non-numeric relevance discarded, out-of-range relevance clamped to [0, 1] (recorded), duplicate ids keep the first occurrence. Unscored candidates fill remaining `final_k` slots by similarity with `relevance: None`.
-- Ordering: relevance desc, then similarity desc, then id.
-- **Fallback** (used whenever the reranker is unavailable, times out, errors, or produces no usable scores): candidates ordered by similarity, `reranked: false`, `rerank_fallback: true` with a human-readable `rerank_reason`. Generation still proceeds. An empty candidate set is not a fallback — it yields empty evidence with an explanatory reason.
+- Ordering: exact lexical matches first, then relevance, hybrid retrieval score, similarity, and id.
+- **Fallback** (used whenever the reranker is unavailable, times out, errors, or produces no usable scores): candidates ordered by exact lexical match and hybrid retrieval score, `reranked: false`, `rerank_fallback: true` with a human-readable `rerank_reason`. Generation still proceeds. An empty candidate set is not a fallback — it yields empty evidence with an explanatory reason.
 
 ## Adaptive RAG
 
@@ -192,8 +202,9 @@ Three fixed strategies; the router can never invent new ones or change pipeline 
 - **STANDARD**: single-fact question, one retrieval pass (12 candidates).
 - **COMPLEX**: broad/multi-aspect question, larger candidate set (24).
 - **MULTI_HOP**: question needing 2–3 separate facts; the router must supply 2–3 standalone subqueries, each retrieved independently (12 each) and merged/deduped by chunk id keeping the highest similarity (ties keep first-seen). A failing/empty subquery contributes nothing instead of failing the whole query.
-- **Fallback**: any router failure — no client, timeout, exception, non-JSON output, unknown strategy, or too few subqueries — falls back to STANDARD with `router_fell_back: true` and an explanatory reason. Empty questions also fall back.
-- **Insufficient evidence**: after reranking, evidence is insufficient when empty or when every item's effective score (reranker `relevance`, else retrieval `similarity`) is below `ROUTER_RELEVANCE_THRESHOLD` (0.15). The generator is then instructed to state insufficiency explicitly instead of answering, and no weak evidence is forwarded to it.
+- **Providers**: Groq is tried first when configured; Gemini is the structured-output fallback. Embeddings always remain on Gemini Embedding 2.
+- **Fallback**: any router failure — no provider, timeout, exception, invalid output, unknown strategy, or too few subqueries — falls back to STANDARD with `router_fell_back: true` and an explanatory reason. Empty questions also fall back.
+- **Insufficient evidence**: after reranking, evidence is insufficient when empty or when every item's effective score (reranker `relevance`, else retrieval `similarity`) is below `ROUTER_RELEVANCE_THRESHOLD` (0.15), except a direct lexical match. The generator is then instructed to state insufficiency explicitly instead of answering, and no weak evidence is forwarded to it.
 
 ## Grounding Verification
 
@@ -208,7 +219,7 @@ Three fixed strategies; the router can never invent new ones or change pipeline 
 - **Benchmark** (`evaluation/benchmark/benchmark_v1.json`, v1.0.0, `multimodal-rag-benchmark`): 25 questions — 5 factual, 5 semantic, 4 difficult, 3 comparison, 4 multi-hop, 2 evidence_specific, 2 unanswerable. Every answerable question grounds its answer tokens in its listed sources; every multi-hop question needs all its sources (no single source covers the full answer); unanswerable subjects (penguins; anglerfish bioluminescence) are absent from the corpus.
 - **Matching rule**: expected ids are source-level; retrieved chunk candidates are deduped by `source_id` (first-seen order) before scoring.
 - **Retrieval metrics**: Recall@K = relevant retrieved in top K / total relevant; MRR = 1 / rank of first relevant hit (0 when none); Precision@K also recorded. Aggregates are means over **answerable questions only** (23 of 25).
-- **LLM judge**: per-question `correctness` / `groundedness` / `citation_correctness` on a 0–1 scale. Failed/timed-out/invalid judgments are recorded as `unavailable` — never zero, never silently dropped. Out-of-range judge scores invalidate the whole judgment (rejected, not clamped).
+- **LLM judge**: Groq-first with Gemini fallback; per-question `correctness` / `groundedness` / `citation_correctness` on a 0–1 scale. Failed/timed-out/invalid judgments are recorded as `unavailable` — never zero, never silently dropped. Out-of-range judge scores invalidate the whole judgment (rejected, not clamped).
 - **Unanswerable questions** (q24, q25): excluded from Recall@K/MRR aggregates and scored separately as `correctly_handled` (insufficient evidence stated) vs `miscount`.
 - **Runners**: `python -m evaluation.run_evaluation` writes `results/run_<timestamp>.json`; `python -m evaluation.run_comparison` writes `results/comparison_<timestamp>.json` with baseline (raw similarity top-K, K = final_k = 5) vs improved (full pipeline) aggregates plus computed `differences_improved_minus_baseline`. Without `GOOGLE_API_KEY`, deterministic offline embeddings are used and generation/judge record `unavailable`.
 

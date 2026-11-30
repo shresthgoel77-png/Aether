@@ -328,9 +328,13 @@ class _GroqAdkTier:
 
     def generate(self, prompt, **options):
         remaining = self.remaining()
+        call_end = min(
+            self.end,
+            self.generator.state.clock() + float(options.get("timeout", remaining)),
+        )
         reserve = max(MIN_TIMEOUT_SECONDS + 0.1,
-                      min(self.generator.state.policy.fallback_reserve_seconds, remaining / 2))
-        adk_end = self.end - reserve
+                      min(self.generator.state.policy.fallback_reserve_seconds, (call_end - self.generator.state.clock()) / 2))
+        adk_end = call_end - reserve
         if adk_end > self.generator.state.clock() and self.enabled and self.available:
             self.attempted = True
             async def attempt():
@@ -348,23 +352,26 @@ class _GroqAdkTier:
                     future.cancel()
             try:
                 answer = future.result(timeout=self.remaining(adk_end))
-                self.remaining()
+                self.remaining(call_end)
                 if not _usable(answer):
                     raise _GroqAdkUnavailable("No usable final Groq ADK answer")
                 self.used_adk = True
                 return answer
             except Exception as exc:
-                self.remaining()
+                self.remaining(call_end)
                 if not (isinstance(exc, (_GroqAdkUnavailable, TimeoutError)) or is_transient_error(exc)):
                     raise
             finally:
                 future.cancel()
                 with self.lock:
                     self.pending = None
-        remaining = self.remaining()
+        remaining = self.remaining(call_end)
         if remaining < MIN_TIMEOUT_SECONDS or not (self.enabled and self.available):
             raise TimeoutError("No time for direct synthesis")
-        return self.direct.generate(prompt, **{**options, "timeout": min(options["timeout"], remaining)})
+        return self.direct.generate(
+            prompt,
+            **{**options, "timeout": min(float(options.get("timeout", remaining)), remaining)},
+        )
 
 
 async def _generate_answer(question: str, retrieval: dict[str, Any], insufficient_evidence: bool = False):
@@ -383,13 +390,13 @@ async def _generate_answer(question: str, retrieval: dict[str, Any], insufficien
             question=question, retrieval_payload=retrieval,
             insufficient_evidence=insufficient_evidence, credential_contexts=contexts,
         )
-        if tier is not None and result.used_fallback:
+        if tier is not None and not result.detail.startswith("Gemini answer fallback"):
             detail = (
-                "Groq ADK tool-loop fallback." if tier.used_adk
+                "Groq ADK tool-loop synthesis." if tier.used_adk
                 else "Direct Groq synthesis after ADK tool-loop failure." if tier.attempted
                 else "Direct Groq synthesis; insufficient time for the optional ADK tool loop."
             )
-            return AnswerResult(result.answer, True, detail)
+            return AnswerResult(result.answer, result.used_fallback, detail)
         return result
     finally:
         if tier is not None:
@@ -410,6 +417,7 @@ async def health():
         "status": "ok" if ADK_AVAILABLE and not SETUP_ERROR else "setup_required",
         "adk": ADK_AVAILABLE,
         "setup_error": SETUP_ERROR,
+        "router_timeout_seconds": ROUTER.timeout,
         **space_info,
     }
 
@@ -576,7 +584,7 @@ async def add_url_source(req: UrlSourceRequest):
             response.raise_for_status()
         text = _extract_text_from_html(response.text)
         title = req.title or url.replace("https://", "").replace("http://", "")[:80]
-        source = await run_in_threadpool(RAG_STORE.add_text_source, title, text[:12000], "url")
+        source = await run_in_threadpool(RAG_STORE.add_text_source, title, text, "url")
         snapshot = await run_in_threadpool(RAG_STORE.snapshot)
     except Exception as exc:
         raise HTTPException(400, f"Could not ingest URL: {exc}") from exc
@@ -618,12 +626,7 @@ async def delete_source(source_id: str):
 
 
 def _evidence_payload(evidence: list[dict[str, Any]]) -> dict[str, Any]:
-    """Shape the reranked evidence for the ADK generator.
-
-    Mirrors MultimodalRagStore.retrieval_payload exactly (citation, source,
-    modality, similarity, evidence) so generation's input conventions are
-    unchanged; only the evidence items and their order change.
-    """
+    """Shape reranked evidence for grounded answer generation."""
     return {
         "provider": RAG_STORE.embedding_provider,
         "matches": [
@@ -633,6 +636,12 @@ def _evidence_payload(evidence: list[dict[str, Any]]) -> dict[str, Any]:
                 "modality": item["modality"],
                 "similarity": item["similarity"],
                 "evidence": item["text"],
+                **(
+                    {"metadata": {"page_number": item["metadata"]["page_number"]}}
+                    if isinstance(item.get("metadata"), dict)
+                    and item["metadata"].get("page_number") is not None
+                    else {}
+                ),
             }
             for item in evidence
         ],
@@ -787,12 +796,22 @@ async def ask(req: AskRequest):
         )
     else:
         retrieval_detail = f"Embedded query and retrieved {len(candidates)} candidate chunks"
+    source_records = space.get("sources") or []
+    source_count = len(source_records)
+    chunk_count = sum(
+        int(source.get("chunks", 0))
+        for source in source_records
+        if isinstance(source, dict) and isinstance(source.get("chunks", 0), int)
+    )
     trace.extend(
         [
             {
                 "agent": "space_inspector",
                 "status": "complete",
-                "detail": f"{len(RAG_STORE.sources)} sources, {len(RAG_STORE.chunks)} chunks, {RAG_STORE.dimensions} dimensions",
+                "detail": (
+                    f"{source_count} source records, {chunk_count} evidence chunks, "
+                    f"{RAG_STORE.dimensions} dimensions from the shared persistent store"
+                ),
             },
             {
                 "agent": "retrieval_tool",
@@ -811,7 +830,7 @@ async def ask(req: AskRequest):
                 "agent": "answer_synthesizer",
                 "status": "fallback" if generation.used_fallback else "complete",
                 "detail": (
-                    (generation.detail + " " if generation.used_fallback else "")
+                    (generation.detail + " " if generation.detail else "")
                     + ("Stated that evidence is insufficient to answer the question."
                     if insufficient
                     else "Generated grounded answer; citations are shown separately")

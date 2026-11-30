@@ -54,7 +54,7 @@ def api_error(code):
     return cls(code, {"error": {"message": "secret-key prompt source-content"}})
 
 
-def generator(groq=None, *, timeout=10, clock=None):
+def generator(groq=None, *, timeout=20, clock=None):
     kwargs = {} if clock is None else {"clock": clock, "cooldown": failover.GeminiTextCooldown(clock=clock)}
     state = failover.GeminiTextFailover(groq_client=groq if groq is not None else Groq(), **kwargs)
     return AnswerFallback(text_failover=state, timeout=timeout)
@@ -79,27 +79,27 @@ def isolated_configuration(monkeypatch):
     monkeypatch.setattr(groq_client, "_default_wrapper", None)
 
 
-def test_successful_primary_is_preserved_exactly():
+def test_groq_primary_is_used_before_gemini():
     groq = Groq()
 
     async def primary():
-        return " existing Gemini answer "
+        raise AssertionError("Gemini must not run after a usable Groq answer")
 
     result = asyncio.run(generate(generator(groq), primary))
-    assert result.answer == " existing Gemini answer " and not result.used_fallback
-    assert not groq.calls
+    assert result.answer == "Paris is the capital of France." and not result.used_fallback
+    assert result.detail == "Groq primary." and len(groq.calls) == 1
 
 
 @pytest.mark.parametrize("failure", [api_error(429), api_error(503), TimeoutError(), HTTPException(503, "setup secret")])
-def test_one_handoff_for_classified_failure_or_timeout(failure):
-    groq, calls = Groq(), []
+def test_groq_failure_hands_off_once_to_gemini(failure):
+    groq, calls = Groq(failure), []
 
     async def primary():
         calls.append(1)
-        raise failure
+        return "Gemini answer grounded in the packet."
 
     result = asyncio.run(generate(generator(groq), primary))
-    assert result.used_fallback and result.answer == "Paris is the capital of France."
+    assert result.used_fallback and result.answer == "Gemini answer grounded in the packet."
     assert len(calls) == len(groq.calls) == 1
     options = groq.calls[0][1]
     assert options["stage"] == "generation" and options["temperature"] == 0.25
@@ -107,17 +107,18 @@ def test_one_handoff_for_classified_failure_or_timeout(failure):
 
 
 @pytest.mark.parametrize("answer", [None, "", " \n ", "...", {"text": "not a final answer"}])
-def test_unusable_primary_output_hands_off(answer):
+def test_unusable_groq_output_hands_off_to_gemini(answer):
     async def primary():
-        return answer
+        return "Gemini fallback answer."
 
-    result = asyncio.run(generate(generator(), primary))
-    assert result.used_fallback
+    result = asyncio.run(generate(generator(Groq(answer)), primary))
+    assert result.used_fallback and result.answer == "Gemini fallback answer."
 
 
 @pytest.mark.parametrize("failure", [api_error(401), api_error(400), ValueError("secret request"), RuntimeError("safety refusal")])
-def test_permanent_or_programming_errors_do_not_call_groq(failure):
+def test_gemini_permanent_or_programming_errors_are_sanitized_when_groq_is_unavailable(failure):
     groq = Groq()
+    groq.available = False
 
     async def primary():
         raise failure
@@ -137,7 +138,7 @@ def test_failed_or_unusable_secondary_is_sanitized_and_never_loops(outcome):
 
 
 @pytest.mark.parametrize("enabled,available", [(False, True), (True, False), (False, False)])
-def test_disabled_or_unconfigured_groq_never_hides_generation_unavailability(enabled, available):
+def test_disabled_or_unconfigured_groq_leaves_gemini_unavailable(enabled, available):
     groq = Groq()
     groq.enabled, groq.available = enabled, available
     with pytest.raises(AnswerUnavailable):
@@ -154,15 +155,16 @@ def test_applicable_cooldown_skips_primary_and_expiry_restores_it():
         calls.append(1)
         return "primary restored"
 
-    assert asyncio.run(generate(instance, primary)).used_fallback
+    result = asyncio.run(generate(instance, primary))
+    assert not result.used_fallback and "cooldown" in result.detail
     assert not calls
     clock.now += 45
-    assert asyncio.run(generate(instance, primary)).answer == "primary restored"
-    assert len(calls) == len(groq.calls) == 1
+    assert asyncio.run(generate(instance, primary)).answer == "Paris is the capital of France."
+    assert not calls and len(groq.calls) == 2
 
 
 @pytest.mark.parametrize("change", ["model", "credential", "disabled", "unconfigured"])
-def test_inapplicable_cooldown_or_unavailable_fallback_still_calls_primary(change):
+def test_groq_is_primary_unless_disabled_or_unconfigured(change):
     groq, calls = Groq(), []
     instance = generator(groq)
     instance.state.cooldown.open(
@@ -178,13 +180,21 @@ def test_inapplicable_cooldown_or_unavailable_fallback_still_calls_primary(chang
         calls.append(1)
         return "primary answer"
 
-    assert not asyncio.run(generate(instance, primary)).used_fallback
-    assert calls == [1] and not groq.calls
+    result = asyncio.run(generate(instance, primary))
+    assert not result.used_fallback
+    if change in {"disabled", "unconfigured"}:
+        assert calls == [1] and not groq.calls
+        assert result.answer == "primary answer"
+    else:
+        assert not calls and len(groq.calls) == 1
+        assert result.answer == "Paris is the capital of France."
 
 
 def test_rate_limit_opens_all_matching_text_contexts():
-    instance = generator()
-    asyncio.run(generate(instance, failed, contexts=("api-key:test", "injected-client:shared")))
+    groq = Groq(api_error(503))
+    instance = generator(groq)
+    with pytest.raises(AnswerUnavailable):
+        asyncio.run(generate(instance, failed, contexts=("api-key:test", "injected-client:shared")))
     for context in ("api-key:test", "injected-client:shared"):
         assert instance.state.cooldown.remaining(GENERATION_MODEL, context) > 40
 
@@ -240,18 +250,17 @@ def test_fallback_insufficiency_cannot_invent_facts(packet, insufficient):
 
 
 def test_one_deadline_reserves_time_for_fallback():
-    clock, groq = Clock(), Groq()
+    clock, groq = Clock(), Groq(api_error(503))
 
     async def primary():
-        clock.now += 5  # Primary slice has expired; the total deadline is still alive.
-        return "late primary answer"
+        return "Gemini fallback answer."
 
-    result = asyncio.run(generate(generator(groq, clock=clock), primary))
-    assert result.used_fallback and groq.calls[0][1]["timeout"] == 5
+    result = asyncio.run(generate(generator(groq, timeout=20, clock=clock), primary))
+    assert result.used_fallback and result.answer == "Gemini fallback answer."
+    assert groq.calls[0][1]["timeout"] == 10
 
 
-@pytest.mark.parametrize("provider", ["primary", "secondary"])
-def test_overall_deadline_discards_late_success_without_new_calls(provider):
+def test_overall_deadline_discards_late_groq_success_without_gemini_call():
     clock = Clock()
 
     def late():
@@ -259,15 +268,15 @@ def test_overall_deadline_discards_late_success_without_new_calls(provider):
         return "late success"
 
     async def primary():
-        return late() if provider == "primary" else await failed()
+        raise AssertionError("Gemini must not start after the overall deadline")
 
     groq = Groq(late)
     with pytest.raises(AnswerUnavailable):
         asyncio.run(generate(generator(groq, clock=clock), primary))
-    assert len(groq.calls) == (0 if provider == "primary" else 1)
+    assert len(groq.calls) == 1
 
 
-def test_primary_timeout_hands_off_and_ignores_cancellation_resistant_result(monkeypatch):
+def test_groq_timeout_hands_off_and_ignores_cancellation_resistant_result(monkeypatch):
     async def scenario():
         release = asyncio.Event()
         finished = asyncio.Event()
@@ -275,15 +284,15 @@ def test_primary_timeout_hands_off_and_ignores_cancellation_resistant_result(mon
         actual_wait = asyncio.wait
         waits = []
 
-        async def expire_primary(tasks, *, timeout):
+        async def expire_provider(tasks, *, timeout):
             waits.append(timeout)
-            if len(waits) == 1:
-                await asyncio.sleep(0)  # Let the primary start before expiring its slice.
-                clock.now += 5
+            if len(waits) <= 2:
+                await asyncio.sleep(0)
+                clock.now += timeout
                 return set(), set(tasks)
             return await actual_wait(tasks, timeout=timeout)
 
-        monkeypatch.setattr(asyncio, "wait", expire_primary)
+        monkeypatch.setattr(asyncio, "wait", expire_provider)
 
         async def primary():
             try:
@@ -294,11 +303,12 @@ def test_primary_timeout_hands_off_and_ignores_cancellation_resistant_result(mon
             finally:
                 finished.set()
 
-        instance = generator(clock=clock)
+        instance = generator(clock=clock, timeout=20)
         try:
-            result = await generate(instance, primary)
-            assert result.used_fallback and len(instance.state.groq.calls) == 1
-            assert waits == [5, 5]
+            with pytest.raises(AnswerUnavailable):
+                await generate(instance, primary)
+            assert len(instance.state.groq.calls) == 1
+            assert waits == [10, 10]
         finally:
             release.set()
             await asyncio.wait_for(finished.wait(), 2)
@@ -320,12 +330,12 @@ def test_cancellation_propagates_without_handoff_or_fake_success(provider):
             return "ignored late answer"
 
         async def primary():
-            if provider == "secondary":
-                raise api_error(429)
+            if provider == "primary":
+                raise AssertionError("Gemini must not run while Groq is primary")
             entered.set()
             await asyncio.Future()
 
-        groq = Groq(secondary)
+        groq = Groq(secondary if provider == "primary" else api_error(429))
         task = asyncio.create_task(generate(generator(groq), primary))
         try:
             await asyncio.wait_for(entered.wait(), 2)
@@ -334,9 +344,9 @@ def test_cancellation_propagates_without_handoff_or_fake_success(provider):
                 await task
         finally:
             release.set()
-            if provider == "secondary":
+            if provider == "primary":
                 await asyncio.wait_for(finished.wait(), 2)
-        assert len(groq.calls) == (1 if provider == "secondary" else 0)
+        assert len(groq.calls) == 1
 
     asyncio.run(scenario())
 
@@ -372,9 +382,9 @@ def test_queued_secondary_worker_cannot_dispatch_after_cancellation_or_expiry(mo
 
         async def expire_secondary(tasks, *, timeout):
             waits.append(timeout)
-            if len(waits) == 2:
+            if len(waits) == 1:
                 await entered.wait()
-                clock.now += 11
+                clock.now += timeout + 1
                 return set(), set(tasks)
             return await actual_wait(tasks, timeout=timeout)
 
@@ -409,7 +419,7 @@ def test_existing_groq_wrapper_generation_model_and_plain_text_contract(monkeypa
     sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
     wrapper = groq_client.GroqClientWrapper(client=sdk, failover_enabled=True)
     result = asyncio.run(generate(generator(wrapper), failed))
-    assert result.used_fallback and len(calls) == 1
+    assert not result.used_fallback and len(calls) == 1
     assert calls[0]["model"] == "test-generation-model"
     assert "response_format" not in calls[0]  # Answers remain plain prose.
     assert calls[0]["messages"][0]["role"] == "system"
@@ -464,18 +474,19 @@ def test_endpoint_reuses_final_packet_runs_exact_verification_and_keeps_response
     response = api.client.post("/ask", json={"question": "capital?", "top_k": 1})
     assert response.status_code == 200, response.text
     data = response.json()
-    assert api.calls["retrieval"] == api.calls["rerank"] == len(api.calls["primary"]) == 1
+    assert api.calls["retrieval"] == api.calls["rerank"] == 1
     verification = api.calls["verification"][0]
     assert verification[1] == data["answer"] and verification[2] is api.evidence
     assert verification[3] == ["s1::1"]
-    assert api.calls["primary"][0][1]["matches"][0]["evidence"] == api.evidence[0]["text"]
+    prompt = json.loads(api.groq.calls[0][0])
+    assert prompt["evidence"][0]["evidence"] == api.evidence[0]["text"]
     assert "UNSELECTED" not in api.groq.calls[0][0] and "googleapis" not in api.groq.calls[0][0]
     assert data["rerank_fallback"] is False and data["router_fell_back"] is False
     assert data["grounded"] is True and data["matches"][0]["id"] == "s1::1"
     assert [item["agent"] for item in data["trace"]] == [
         "query_router", "space_inspector", "retrieval_tool", "reranker", "answer_synthesizer", "grounding_verifier",
     ]
-    assert data["trace"][4]["status"] == "fallback" and "Groq" in data["trace"][4]["detail"]
+    assert data["trace"][4]["status"] == "complete" and "Groq primary" in data["trace"][4]["detail"]
     for name in ("retrieval_latency", "reranking_latency", "generation_latency", "verification_latency", "total_latency"):
         assert data[name] == data["latencies"][name] and data[name] >= 0
     assert data["latencies"]["routing_latency"] >= 0
@@ -488,6 +499,7 @@ def test_endpoint_resolves_monkeypatched_primary_at_runtime_even_without_adk(api
 
     monkeypatch.setattr(server, "ADK_AVAILABLE", False)
     monkeypatch.setattr(server, "_run_adk_agent", replacement)
+    api.groq.available = False
     data = api.client.post("/ask", json={"question": "capital?"}).json()
     assert data["answer"] == " unchanged primary answer " and not api.groq.calls
     assert data["trace"][4]["status"] == "complete"
@@ -498,10 +510,10 @@ def test_endpoint_insufficient_evidence_verifies_the_exact_empty_packet(api):
     api.evidence[0]["relevance"] = 0
     data = api.client.post("/ask", json={"question": "unrelated question?"}).json()
     assert data["answer"] == INSUFFICIENT_MESSAGE and data["insufficient_evidence"] is True
-    assert api.calls["primary"][0][1]["matches"] == []
+    assert not api.calls["primary"]
     assert api.calls["verification"][0][2:] == ([], [])
     assert json.loads(api.groq.calls[0][0])["evidence"] == []
-    assert len(data["trace"]) == 6 and data["trace"][4]["status"] == "fallback"
+    assert len(data["trace"]) == 6 and data["trace"][4]["status"] == "complete"
 
 
 def test_endpoint_generation_failure_is_a_sanitized_503(api):
@@ -509,7 +521,7 @@ def test_endpoint_generation_failure_is_a_sanitized_503(api):
     response = api.client.post("/ask", json={"question": "capital?"})
     assert response.status_code == 503 and response.json() == {"detail": UNAVAILABLE_MESSAGE}
     assert api.calls["retrieval"] == api.calls["rerank"] == 1
-    assert not api.calls["verification"] and len(api.groq.calls) == 1
+    assert not api.calls["verification"] and len(api.groq.calls) == len(api.calls["primary"]) == 1
 
 
 def test_endpoint_applicable_shared_text_cooldown_skips_adk(api, monkeypatch):

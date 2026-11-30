@@ -30,12 +30,20 @@ from typing import Any
 from google import genai
 from google.genai import types
 
-from failover import FailoverCancelled, FailoverDeadlineExceeded, GeminiTextFailover
+from failover import (
+    FailoverCancelled,
+    FailoverDeadlineExceeded,
+    GeminiTextFailover,
+    MIN_GEMINI_TIMEOUT_SECONDS,
+    configured_timeout_seconds,
+)
 from groq_client import GroqClientWrapper, MIN_TIMEOUT_SECONDS
 from reranker import RERANK_CANDIDATE_K
 
 ROUTER_MODEL = os.getenv("ROUTER_MODEL", "gemini-3-flash-preview")
-ROUTER_TIMEOUT_SECONDS = float(os.getenv("ROUTER_TIMEOUT_SECONDS", "15"))
+ROUTER_TIMEOUT_SECONDS = configured_timeout_seconds(
+    "ROUTER_TIMEOUT_SECONDS", 15, minimum=MIN_GEMINI_TIMEOUT_SECONDS + MIN_TIMEOUT_SECONDS
+)
 ROUTER_COMPLEX_CANDIDATE_K = int(os.getenv("ROUTER_COMPLEX_CANDIDATE_K", "24"))
 ROUTER_MULTIHOP_CANDIDATE_K = int(
     os.getenv("ROUTER_MULTIHOP_CANDIDATE_K", str(RERANK_CANDIDATE_K))
@@ -169,6 +177,10 @@ def validate_router_output(parsed: Any) -> dict[str, Any] | None:
     return {"strategy": strategy, "reason": reason, "subqueries": subqueries}
 
 
+def _valid_router_text(text: str) -> bool:
+    return validate_router_output(_extract_json(text)) is not None
+
+
 def merge_candidates_keep_best(candidate_sets: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
     """Merge candidate sets from independent retrievals, deduplicating by chunk id.
 
@@ -193,12 +205,15 @@ def evidence_is_sufficient(evidence: list[dict[str, Any]], threshold: float) -> 
 
     Insufficient when the set is empty, or when every item's effective score is
     below `threshold`. An item's effective score is its reranker "relevance"
-    when present and numeric, otherwise its retrieval "similarity" (this covers
-    the reranking-fallback path where relevance is None).
+    when present and numeric, otherwise its retrieval "similarity". A lexical
+    exact match is independently sufficient and cannot be rejected solely
+    because a semantic reranker scored it low.
     """
     if not evidence:
         return False
     for item in evidence:
+        if item.get("exact_match") is True:
+            return True
         relevance = item.get("relevance")
         if isinstance(relevance, bool) or not isinstance(relevance, (int, float)):
             score = item.get("similarity", 0.0)
@@ -274,7 +289,7 @@ class QueryRouter:
                 **default,
                 "reason": f"Router unavailable ({ROUTER_MODEL}); using STANDARD.",
                 "fell_back": True,
-                "error": "No Gemini client configured for routing.",
+                "error": "No text provider configured for routing.",
             }
 
         try:
@@ -320,7 +335,7 @@ class QueryRouter:
         calls. Expired workers cannot dispatch retries or another provider.
         """
         if not self.available:
-            raise RuntimeError("No Gemini client configured for routing.")
+            raise RuntimeError("No text provider configured for routing.")
         result: dict[str, Any] = {}
         deadline = time.monotonic() + self.timeout
         cancel_event = threading.Event()
@@ -361,15 +376,15 @@ class QueryRouter:
             return remaining
 
         groq_options = {"json_mode": True, "schema": RESPONSE_SCHEMA, "temperature": 0.0}
-        if self.client is None:
-            if not self.available:
-                raise RuntimeError("No Gemini client configured for routing.")
-            remaining = remaining_time()
-            if remaining < MIN_TIMEOUT_SECONDS:
-                raise FailoverDeadlineExceeded("Insufficient routing time for Groq")
-            return self._failover.groq.generate(prompt, timeout=remaining, stage="router", **groq_options)
 
         def gemini_generate(*, timeout: float) -> str:
+            if self.client is None:
+                raise RuntimeError("Gemini is not configured for routing.")
+            request_timeout_ms = int(min(timeout, remaining_time()) * 1000)
+            if request_timeout_ms < MIN_GEMINI_TIMEOUT_SECONDS * 1000:
+                raise FailoverDeadlineExceeded(
+                    "Insufficient time for Gemini's minimum 10-second request timeout."
+                )
             response = self.client.models.generate_content(
                 model=self.model,
                 contents=[prompt],
@@ -378,7 +393,7 @@ class QueryRouter:
                     response_mime_type="application/json",
                     response_schema=RESPONSE_SCHEMA,
                     http_options=types.HttpOptions(
-                        timeout=max(1, int(min(timeout, remaining_time()) * 1000)),
+                        timeout=request_timeout_ms,
                         retry_options=types.HttpRetryOptions(attempts=1),
                     ),
                 ),
@@ -389,5 +404,6 @@ class QueryRouter:
             gemini_generate, prompt=prompt, model=self.model,
             credential_context=self._credential_context, timeout=self.timeout,
             deadline=deadline, cancel_event=cancel_event, stage="router",
-            groq_options=groq_options,
+            groq_options=groq_options, primary_provider="groq",
+            output_validator=_valid_router_text,
         )

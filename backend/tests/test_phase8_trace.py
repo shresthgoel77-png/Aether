@@ -252,13 +252,13 @@ def test_evaluation_summary_malformed_file(client, monkeypatch, tmp_path):
 
 
 def test_frontend_fallback_states_present():
-    """Static check: new UI sections render explicit fallback states."""
-    text = (Path(__file__).resolve().parents[2] / "frontend" / "src" / "App.tsx").read_text(
-        encoding="utf-8"
-    )
-    assert "/evaluation/summary" in text
-    assert "No evaluation results yet" in text
-    assert "verification unavailable" in text.lower() or "Verification did not run" in text
-    assert "fallback" in text.lower()
-    assert "VectorSpace" in text  # 3D visualization still present
-    assert "makeGlowTexture" in text  # Three.js code untouched
+    """Static check: relocated panels retain fallback states without the old visualization."""
+    frontend = Path(__file__).resolve().parents[2] / "frontend" / "src"
+    app = (frontend / "App.tsx").read_text(encoding="utf-8")
+    evaluation = (frontend / "components" / "EvaluationPanel.tsx").read_text(encoding="utf-8")
+    assert "/evaluation/summary" in evaluation
+    assert "No evaluation results yet" in evaluation
+    assert "verification unavailable" in app.lower() or "Verification did not run" in app
+    assert "fallback" in app.lower()
+    assert "VectorSpace" not in app
+    assert "makeGlowTexture" not in app

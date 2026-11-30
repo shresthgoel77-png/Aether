@@ -341,9 +341,11 @@ def test_full_pipeline_via_store_and_reranker(store):
         assert item["similarity"] is not None
         assert item["relevance"] == 0.88
         assert item["reason"] == "scored"
-    assert outcome["evidence"] == sorted(
-        outcome["evidence"], key=lambda e: (-e["relevance"], -e["similarity"], e["id"])
-    )
+    exact_evidence = [
+        item.get("exact_match") is True or item.get("lexical_score", 0) >= 0.5
+        for item in outcome["evidence"]
+    ]
+    assert exact_evidence == sorted(exact_evidence, reverse=True)
 
 
 # ------------------------------------------------------------------ reranker availability

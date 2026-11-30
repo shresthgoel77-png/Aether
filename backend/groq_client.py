@@ -36,6 +36,7 @@ GROQ_ROUTER_MODEL_ENV = "GROQ_ROUTER_MODEL"
 GROQ_RERANKER_MODEL_ENV = "GROQ_RERANKER_MODEL"
 GROQ_VERIFIER_MODEL_ENV = "GROQ_VERIFIER_MODEL"
 GROQ_GENERATION_MODEL_ENV = "GROQ_GENERATION_MODEL"
+GROQ_JUDGE_MODEL_ENV = "GROQ_JUDGE_MODEL"
 
 # Primary default model starting with openai/gpt-oss-120b
 DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
@@ -90,11 +91,15 @@ def _is_truthy(val: str | None) -> bool:
 
 
 def is_groq_failover_enabled() -> bool:
-    """Check if Groq failover has been explicitly enabled.
+    """Return whether Groq is enabled, defaulting on when a key is configured.
 
-    Requires explicit enablement via GROQ_FAILOVER_ENABLED=true; defaults to False.
+    GROQ_FAILOVER_ENABLED=false remains an explicit opt-out. When unset, a
+    configured GROQ_API_KEY enables Groq so it can be the primary text provider.
     """
-    return _is_truthy(os.getenv(GROQ_FAILOVER_ENABLED_ENV))
+    configured = os.getenv(GROQ_FAILOVER_ENABLED_ENV)
+    if configured is not None:
+        return _is_truthy(configured)
+    return bool(os.getenv(GROQ_API_KEY_ENV, "").strip())
 
 
 def is_groq_available() -> bool:
@@ -127,6 +132,11 @@ def get_generation_model() -> str:
     return os.getenv(GROQ_GENERATION_MODEL_ENV, "").strip() or DEFAULT_GROQ_MODEL
 
 
+def get_judge_model() -> str:
+    """Return the configured Groq model for evaluation judging."""
+    return os.getenv(GROQ_JUDGE_MODEL_ENV, "").strip() or DEFAULT_GROQ_MODEL
+
+
 def get_stage_model(stage: str) -> str:
     """Resolve the model for a named pipeline stage."""
     s = stage.lower()
@@ -136,6 +146,8 @@ def get_stage_model(stage: str) -> str:
         return get_reranker_model()
     if "verif" in s:
         return get_verifier_model()
+    if "judg" in s:
+        return get_judge_model()
     if "gen" in s or "answer" in s:
         return get_generation_model()
     return DEFAULT_GROQ_MODEL
@@ -178,7 +190,7 @@ class GroqClientWrapper:
 
     @property
     def enabled(self) -> bool:
-        """Whether Groq failover is explicitly enabled."""
+        """Whether Groq is enabled by explicit flag or configured key."""
         if self._injected_enabled is not None:
             return self._injected_enabled
         return is_groq_failover_enabled()
@@ -377,14 +389,14 @@ class GroqClientWrapper:
             raise GroqEmptyResponseError("Groq choice contains no message.")
 
         content = getattr(message, "content", None)
-        if content is None or not content.strip():
+        if not isinstance(content, str) or not content.strip():
             logger.warning(
-                "Groq completion returned empty content (model=%s, finish_reason=%s)",
+                "Groq completion returned invalid or empty content (model=%s, finish_reason=%s)",
                 selected_model,
                 finish_reason,
             )
             raise GroqEmptyResponseError(
-                f"Groq returned an empty completion (finish_reason='{finish_reason}')."
+                f"Groq returned invalid or empty completion content (finish_reason='{finish_reason}')."
             )
 
         # Record operational metrics safely

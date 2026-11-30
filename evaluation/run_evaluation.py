@@ -517,9 +517,8 @@ async def _run_benchmark(
 
     judge = None
     if not skip_judge:
-        # LLMJudge builds a Gemini client only when GOOGLE_API_KEY is set;
-        # otherwise it reports itself unavailable and records generation
-        # metrics as unavailable.
+        # LLMJudge prefers configured Groq, falls back to Gemini, and records
+        # generation metrics as unavailable when neither provider is usable.
         judge = LLMJudge()
 
     per_question_records: list[dict[str, Any]] = []

@@ -325,8 +325,9 @@ def test_groq_error_propagates_once_without_loop(rig):
 def test_insufficient_retry_budget_hands_off_without_sleep(rig):
     helper, clock, secondary, _ = rig
     gemini = Gemini(api_error(503, retry_after="25"))
-    assert generate(helper, gemini, timeout=10) == "groq text"
-    assert gemini.timeouts == [5] and secondary.calls[0][1]["timeout"] == 10
+    with pytest.raises(errors.ServerError):
+        generate(helper, gemini, timeout=10)
+    assert gemini.timeouts == [10] and not secondary.calls
     assert not clock.sleeps
 
 
@@ -335,9 +336,9 @@ def test_no_retry_when_disabled_and_retry_after_exceeds_budget(rig):
     secondary.enabled = False
     error = api_error(503, retry_after="60")
     gemini = Gemini(error)
-    with pytest.raises(errors.ServerError) as raised:
+    with pytest.raises(FailoverDeadlineExceeded):
         generate(helper, gemini, timeout=2)
-    assert raised.value is error and len(gemini.timeouts) == 1
+    assert not gemini.timeouts
     assert not clock.sleeps
 
 
@@ -446,9 +447,9 @@ def test_shared_deadline_covers_successive_stages(rig):
 
     assert generate(helper, Gemini(first), deadline=end) == "first stage"
     next_stage = Gemini(api_error(429))
-    assert generate(helper, next_stage, deadline=end) == "groq text"
-    assert next_stage.timeouts == [3]
-    assert secondary.calls[0][1]["timeout"] == 6
+    with pytest.raises(FailoverDeadlineExceeded):
+        generate(helper, next_stage, deadline=end)
+    assert not next_stage.timeouts and not secondary.calls
     clock.advance(6)
     never = Gemini()
     with pytest.raises(FailoverDeadlineExceeded):
@@ -461,9 +462,18 @@ def test_does_not_dispatch_groq_without_room_for_its_minimum_timeout(rig, timeou
     helper, _, secondary, _ = rig
     gemini = Gemini(api_error(503))
     helper.policy = RetryPolicy(attempts=1)
-    with pytest.raises(errors.ServerError):
+    with pytest.raises(FailoverDeadlineExceeded):
         generate(helper, gemini, timeout=timeout)
-    assert gemini.timeouts == [timeout] and not secondary.calls
+    assert not gemini.timeouts and not secondary.calls
+
+
+def test_groq_first_uses_available_budget_and_keeps_a_full_gemini_reserve(rig):
+    helper, _, secondary, _ = rig
+    gemini = Gemini("gemini fallback")
+    secondary.outcome = api_error(503)
+    assert generate(helper, gemini, timeout=11, primary_provider="groq") == "gemini fallback"
+    assert secondary.calls[0][1]["timeout"] == pytest.approx(1)
+    assert 10 <= gemini.timeouts[0] <= 11
 
 
 def test_oversleep_cannot_start_attempt_after_overall_deadline(rig):

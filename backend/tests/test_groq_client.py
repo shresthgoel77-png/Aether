@@ -145,7 +145,7 @@ def test_groq_unavailable_without_api_key_even_if_enabled(monkeypatch):
 
 def test_generate_raises_when_disabled(monkeypatch):
     """Attempting to generate when disabled raises GroqNotAvailableError."""
-    monkeypatch.delenv("GROQ_FAILOVER_ENABLED", raising=False)
+    monkeypatch.setenv("GROQ_FAILOVER_ENABLED", "false")
     monkeypatch.setenv("GROQ_API_KEY", "test-key")
 
     wrapper = GroqClientWrapper()

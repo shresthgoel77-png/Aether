@@ -11,14 +11,20 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-import os
 import re
 import threading
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from failover import GeminiTextFailover, is_transient_error, retry_after_seconds, status_code
+from failover import (
+    MIN_GEMINI_TIMEOUT_SECONDS,
+    GeminiTextFailover,
+    configured_timeout_seconds,
+    is_transient_error,
+    retry_after_seconds,
+    status_code,
+)
 from groq_client import DEFAULT_REASONING_BUFFER_TOKENS, GroqClientWrapper, MIN_TIMEOUT_SECONDS
 
 
@@ -90,7 +96,16 @@ def _evidence_prompt(question: str, retrieval_payload: dict[str, Any], insuffici
                 continue
             text = _safe_text(item.get("evidence"))
             if text:
-                evidence.append({"source": _safe_text(item.get("source")), "evidence": text})
+                record: dict[str, Any] = {
+                    "source": _safe_text(item.get("source")),
+                    "evidence": text,
+                }
+                metadata = item.get("metadata")
+                if isinstance(metadata, dict):
+                    page_number = metadata.get("page_number")
+                    if isinstance(page_number, int) and not isinstance(page_number, bool):
+                        record["page_number"] = page_number
+                evidence.append(record)
     insufficient = insufficient or not evidence
     return json.dumps({
         "question": _safe_text(question), "insufficient_evidence": insufficient, "evidence": evidence,
@@ -120,10 +135,11 @@ def _consume(task: asyncio.Task) -> None:
 
 
 class AnswerFallback:
-    """One primary call, then at most one secondary call, within one deadline.
+    """Prefer one direct Groq call, then the existing Gemini/ADK fallback.
 
     ANSWER_GENERATION_TIMEOUT_SECONDS defaults to 60 seconds for the entire
-    operation. The existing retry policy supplies the fallback time reserve.
+    operation. A minimum ten-second Gemini reserve prevents invalid downstream
+    SDK deadlines after a Groq timeout.
     """
 
     def __init__(
@@ -131,7 +147,15 @@ class AnswerFallback:
         text_failover: GeminiTextFailover | None = None, timeout: float | None = None,
     ) -> None:
         self.state = text_failover if text_failover is not None else GeminiTextFailover(groq_client=groq_client)
-        self.timeout = timeout if timeout is not None else float(os.getenv("ANSWER_GENERATION_TIMEOUT_SECONDS", "60"))
+        self.timeout = (
+            timeout
+            if timeout is not None
+            else configured_timeout_seconds(
+                "ANSWER_GENERATION_TIMEOUT_SECONDS",
+                60,
+                minimum=MIN_GEMINI_TIMEOUT_SECONDS + MIN_TIMEOUT_SECONDS,
+            )
+        )
         if not math.isfinite(self.timeout) or self.timeout <= 0:
             raise ValueError("answer generation timeout must be finite and positive")
 
@@ -170,63 +194,101 @@ class AnswerFallback:
         end = self.state.clock() + self.timeout
         cancel = threading.Event()
         contexts = tuple(dict.fromkeys(credential_contexts))
-        if not contexts:
-            raise ValueError("A configured Gemini credential context is required")
         groq = self.state.groq
-        fallback = groq.enabled and groq.available and self.timeout > MIN_TIMEOUT_SECONDS
-        # Leave dispatch headroom above Groq's one-second timeout floor.
-        minimum_reserve = MIN_TIMEOUT_SECONDS + min(0.1, (self.timeout - MIN_TIMEOUT_SECONDS) / 2)
-        reserve = max(minimum_reserve, min(self.state.policy.fallback_reserve_seconds, self.timeout / 2)) if fallback else 0
-        primary_end = end - reserve
-        reason = "text cooldown"
-        skip = fallback and any(self.state.cooldown.remaining(model, context) > 0 for context in contexts)
+        prompt, insufficient = _evidence_prompt(question, retrieval_payload, insufficient_evidence)
+        groq_enabled = groq.enabled and groq.available
+        gemini_reserve = max(
+            self.state.policy.gemini_fallback_reserve_seconds,
+            MIN_GEMINI_TIMEOUT_SECONDS,
+        )
+        if end - self.state.clock() < gemini_reserve + MIN_TIMEOUT_SECONDS:
+            gemini_reserve = 0
+        groq_end = end - gemini_reserve
+        groq_attempted = groq_enabled and groq_end - self.state.clock() >= MIN_TIMEOUT_SECONDS
+        reason = "Groq unavailable"
+
         try:
-            if not skip:
+            if groq_attempted:
                 try:
-                    answer = await self._bounded(primary, primary_end)
+                    def generate_groq() -> str:
+                        if cancel.is_set():
+                            raise TimeoutError("Generation cancelled before Groq dispatch.")
+                        remaining = self._remaining(groq_end)
+                        if remaining < MIN_TIMEOUT_SECONDS:
+                            raise TimeoutError("Insufficient time for Groq's minimum request timeout.")
+                        if cancel.is_set():
+                            raise TimeoutError("Generation cancelled before Groq dispatch.")
+                        return groq.generate(
+                            prompt,
+                            stage="generation",
+                            system_instruction=SYSTEM_INSTRUCTION,
+                            temperature=0.25,
+                            max_completion_tokens=900 + DEFAULT_REASONING_BUFFER_TOKENS,
+                            timeout=remaining,
+                        )
+
+                    answer = await self._bounded(
+                        lambda: asyncio.to_thread(generate_groq),
+                        groq_end,
+                    )
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    if not (is_transient_error(exc) or isinstance(exc, TimeoutError)):
+                    if isinstance(exc, (ValueError, TypeError, AssertionError, AttributeError)):
                         raise AnswerUnavailable(UNAVAILABLE_MESSAGE) from None
-                    reason = "Gemini timeout" if isinstance(exc, TimeoutError) else "Gemini provider failure"
-                    rate_limited = status_code(exc) == 429 or (
-                        status_code(exc) is None and bool(re.search(
-                            r"\b(rate limit exceeded|too many requests|resource_exhausted)\b", str(exc), re.I,
-                        ))
-                    )
-                    if fallback and rate_limited:
-                        seconds = max(self.state.policy.cooldown_seconds, retry_after_seconds(exc, wall_time=self.state.wall_time) or 0)
-                        for context in contexts:
-                            self.state.cooldown.open(model, context, seconds)
+                    reason = "Groq timeout" if isinstance(exc, TimeoutError) else "Groq provider failure"
                 else:
                     if _usable(answer):
-                        return AnswerResult(answer)  # Preserve successful primary output exactly.
-                    reason = "no usable Gemini answer"
-            if not fallback:
-                raise AnswerUnavailable(UNAVAILABLE_MESSAGE)
-            self._remaining(end)
-            prompt, insufficient = _evidence_prompt(question, retrieval_payload, insufficient_evidence)
+                        answer = INSUFFICIENT_MESSAGE if insufficient else _clean_fallback(answer, retrieval_payload)
+                        if _usable(answer):
+                            detail = "Groq primary."
+                            if any(
+                                self.state.cooldown.remaining(model, context) > 0
+                                for context in contexts
+                            ):
+                                detail = "Groq primary; Gemini fallback skipped during cooldown."
+                            return AnswerResult(answer, False, detail)
+                    reason = "no usable Groq answer"
 
-            def secondary() -> str:
-                if cancel.is_set():
-                    raise TimeoutError("Generation cancelled")
-                remaining = self._remaining(end)
-                if remaining < MIN_TIMEOUT_SECONDS or not (groq.enabled and groq.available):
-                    raise AnswerUnavailable(UNAVAILABLE_MESSAGE)
-                return groq.generate(
-                    prompt, stage="generation", system_instruction=SYSTEM_INSTRUCTION,
-                    temperature=0.25, max_completion_tokens=900 + DEFAULT_REASONING_BUFFER_TOKENS, timeout=remaining,
+            if groq_attempted and self._remaining(end) < MIN_GEMINI_TIMEOUT_SECONDS:
+                raise AnswerUnavailable(UNAVAILABLE_MESSAGE)
+            cooled_down = groq_attempted and any(
+                self.state.cooldown.remaining(model, context) > 0 for context in contexts
+            )
+            if cooled_down:
+                raise AnswerUnavailable(UNAVAILABLE_MESSAGE)
+            try:
+                answer = await self._bounded(primary, end)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if not (is_transient_error(exc) or isinstance(exc, TimeoutError)):
+                    raise AnswerUnavailable(UNAVAILABLE_MESSAGE) from None
+                rate_limited = status_code(exc) == 429 or (
+                    status_code(exc) is None and bool(re.search(
+                        r"\b(rate limit exceeded|too many requests|resource_exhausted)\b", str(exc), re.I,
+                    ))
                 )
-
-            answer = await self._bounded(lambda: asyncio.to_thread(secondary), end)
+                if rate_limited and contexts:
+                    seconds = max(
+                        self.state.policy.cooldown_seconds,
+                        retry_after_seconds(exc, wall_time=self.state.wall_time) or 0,
+                    )
+                    for context in contexts:
+                        self.state.cooldown.open(model, context, seconds)
+                raise AnswerUnavailable(UNAVAILABLE_MESSAGE) from None
             if not _usable(answer):
                 raise AnswerUnavailable(UNAVAILABLE_MESSAGE)
-            answer = INSUFFICIENT_MESSAGE if insufficient else _clean_fallback(answer, retrieval_payload)
-            if not _usable(answer):
-                raise AnswerUnavailable(UNAVAILABLE_MESSAGE)
-            return AnswerResult(answer, True, f"Groq answer fallback after {reason}.")
+            if groq_attempted:
+                return AnswerResult(
+                    answer,
+                    True,
+                    f"Gemini answer fallback after {reason}.",
+                )
+            return AnswerResult(answer)
         except asyncio.CancelledError:
+            raise
+        except AnswerUnavailable:
             raise
         except Exception:
             raise AnswerUnavailable(UNAVAILABLE_MESSAGE) from None
