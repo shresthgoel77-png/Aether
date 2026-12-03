@@ -66,7 +66,7 @@ the exact `retrieval_payload["matches"]` handed to `_generate_answer`, with
 `metadata.page_number`. These citation IDs match the IDs in `matches` and the
 verifier's `claims[].evidence_ids`. `matches` still contains the final retrieved /
 reranked chunks, with full text, source ID, relevance, reason, and metadata.
-When retrieval is insufficient, `matches` can be nonempty but
+When the available context is insufficient, `matches` can be nonempty but
 `generation_evidence` is **empty**. The page labels those chunks **Retrieval only**.
 Older backends that omit the new field show generation evidence as unknown.
 No extra retrieval, embedding, database writes, or evaluation calls are needed.
@@ -87,8 +87,8 @@ passages or navigation links are shown. Unsupported claims and unavailable
 verification are explicit. There is no invented sentence-to-source mapping.
 The packet records what synthesis was supplied, not proof that a provider consumed
 or used every passage; existing provider adapters may sanitize text.
-External web sources have a separate, explicitly unimplemented category. URLs
-ingested into the index remain indexed documents. Phase D is not implemented.
+External web sources have a separate category. URLs ingested into the index
+remain indexed documents; Phase D search results never enter that index.
 
 Offline checks (Windows; use a fresh `--basetemp` path for each run):
 
@@ -97,6 +97,7 @@ cd backend
 $env:GOOGLE_API_KEY=''
 $env:GROQ_API_KEY=''
 $env:GROQ_FAILOVER_ENABLED='false'
+$env:TAVILY_API_KEY=''
 .\.venv\Scripts\python.exe -m pytest tests -q -p no:cacheprovider --basetemp=.venv/phasec-backend-check
 .\.venv\Scripts\python.exe -m pytest ../evaluation/tests -q -p no:cacheprovider --basetemp=.venv/phasec-evaluation-check
 cd ../frontend
@@ -108,6 +109,67 @@ npm.cmd run build
 The focused backend tests use real disposable Chroma collections and substitute
 only provider calls. Frontend tests use the existing Node/TypeScript/React test
 approach without adding dependencies.
+
+## Lightweight web search (Phase D)
+
+Enable **Web Search** beneath the Workspace question box to permit a supplemental
+lookup. It defaults off and remains selected across page navigation. Only the
+question (up to 2,000 characters), not indexed document text, is sent to Tavily.
+Set `TAVILY_API_KEY` in the backend environment to enable the provider; never put
+this key in a frontend `VITE_` variable.
+
+The existing indexed routing, source filtering, retrieval and reranking run first.
+If `evidence_is_sufficient()` succeeds, search is skipped even when enabled.
+Otherwise, one [Tavily Search API](https://docs.tavily.com/documentation/api-reference/endpoint/search)
+request uses `search_depth=basic`, `topic=general`, `max_results=3`, and one snippet
+per source. Automatic parameter expansion, generated answers, images and raw
+pages are disabled. There are no retries or separate page fetches. The search
+deadline is 8 seconds (6-second HTTP operation timeouts, 2-second connect timeout),
+with a 128 KiB response limit and 4,000 content characters per result.
+
+Results must contain a nonempty snippet and a valid public HTTP(S) URL. Duplicate
+URLs (ignoring fragments and default ports), local/private IP literals, credentials
+in URLs, unsafe schemes, and malformed results are rejected. No DNS lookup or
+page request is made for a result URL. Missing/low relevance scores remain visible
+as search-only results. Only results with finite provider relevance >= 0.5 enter
+generation. This conservative threshold is a heuristic, not proof that a snippet
+answers the question; synthesis is instructed to decline when neither channel
+supports an answer. Missing credentials, empty results, timeout, rate limits and
+malformed responses retain indexed-only behavior with an explicit status.
+
+Send `POST /ask` with optional `web_search: true|false` alongside existing fields.
+Omitting it retains the legacy indexed-only response/trace shape. Explicitly
+providing it adds:
+
+| Field | Meaning |
+| --- | --- |
+| `web_search` | `enabled`, `provider`, `status` (skipped/executed/unavailable/failed), and sanitized `reason` |
+| `external_results` | Up to 3 validated results with answer-local IDs `W1`–`W3`, title, URL, content, optional relevance/publication date, and actual retrieval timestamp |
+| `external_generation_evidence` | Exact separate external packet supplied to synthesis: citation, source, URL, evidence and provider metadata |
+| `indexed_insufficient_evidence` | Original indexed-only sufficiency decision |
+| `verification_scope` | `indexed_only`; verifier scores and claim evidence IDs do not validate the web channel |
+| `latencies.web_search_latency`, `web_search_latency` | Separate elapsed search-decision/search time in milliseconds; also included in total latency |
+
+`matches` always means final **indexed** retrieval; utilization percentages use
+only those matches. `generation_evidence` remains the exact **indexed** packet
+supplied to synthesis. If qualifying web evidence supplements weak indexed
+retrieval, synthesis receives both channels, separately named `matches` and
+`external_evidence`. The direct Groq adapter serializes those as `evidence` and
+`external_evidence`; both ADK routes expose the same request-local retrieval packet.
+If neither channel qualifies, both generation packets are empty and
+`insufficient_evidence` is true. With qualifying web evidence it is false, while
+`indexed_insufficient_evidence` records why search was needed.
+
+Generation treats all passages and metadata as untrusted data. It retains normal
+indexed citation behavior and cites web statements with supplied `[W1]` tokens.
+Only tokens present in the external generation packet become clickable answer
+links. Model-produced URLs are removed and unknown bracketed web IDs are not
+accepted as citations. Returned versus supplied web passages are distinguished in
+Workspace and Sources. Web citation presence does not prove claim support: the
+unchanged verifier receives indexed evidence and indexed IDs only. External
+claim support is not independently verified. Search and model-provider acceptance
+must be checked separately from deterministic tests; no live API calls are needed
+for the regression suites. Phase E is unchanged.
 
 ## Project Structure
 
@@ -199,6 +261,7 @@ Every variable the system actually reads (confirmed by inspection):
 | --- | --- | --- |
 | `GOOGLE_API_KEY` | (none — required for embeddings) | Gemini Embedding 2, PDF OCR fallback, and Gemini/ADK text fallback |
 | `GROQ_API_KEY` | (none) | Enables Groq as the primary text provider; without it text stages use Gemini |
+| `TAVILY_API_KEY` | (none) | Optional Phase D basic search, only after insufficient indexed evidence and explicit opt-in |
 | `GROQ_FAILOVER_ENABLED` | (unset; enabled when `GROQ_API_KEY` is set) | Explicitly disable Groq with `false` or enable it with `true` |
 | `GROQ_ROUTER_MODEL` | `openai/gpt-oss-120b` | Groq router model |
 | `GROQ_RERANKER_MODEL` | `openai/gpt-oss-120b` | Groq reranker model |

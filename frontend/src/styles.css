@@ -1026,9 +1026,22 @@ textarea:focus {
 .source-claim-passages a { display: inline-block; color: var(--read); margin-top: 12px; overflow-wrap: anywhere; font-size: 13px; }
 .sources-external { border-style: dashed; }
 .sources-external > p { margin-top: 10px; }
+.web-search-control { display: flex; flex-shrink: 0; align-items: flex-start; gap: 9px; padding: 10px 0; color: var(--body); font-size: 13px; cursor: pointer; }
+.web-search-control input { accent-color: var(--primary); width: 18px; height: 18px; padding: 0; flex: 0 0 18px; margin: 3px 0 0; }
+.web-search-control small { display: block; color: var(--muted); margin-top: 4px; line-height: 1.4; }
+.web-search-status { flex-shrink: 0; color: var(--body); font-size: 12px; line-height: 1.5; padding: 8px 0; overflow-wrap: anywhere; }
+.external-source { padding: 14px 0; border-top: 1px solid var(--hairline); min-width: 0; }
+.external-source h4 { margin: 10px 0 6px; }
+.external-source a, .external-citation { color: var(--read); overflow-wrap: anywhere; }
+.external-source .source-badge { margin: 0 6px 6px 0; }
+.external-source details { margin-top: 8px; }
+.workspace-external { border-top: 1px dashed var(--hairline-strong); margin-top: 16px; padding-top: 14px; }
+.workspace-external h3 { display: flex; align-items: center; gap: 8px; }
 
 @media (max-width: 980px) {
   .sources-page { flex: 1 0 auto; overflow: visible; }
+  .qa-panel.qa-with-web { height: auto; min-height: 560px; }
+  .qa-with-web .prominent-answer { flex: 0 0 auto; max-height: 480px; }
 }
 @media (max-width: 720px) {
   .sources-page { padding: 20px 12px 32px; }

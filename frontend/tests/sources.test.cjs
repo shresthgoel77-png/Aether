@@ -125,9 +125,9 @@ test('empty, pending, failed, verification-unavailable and deleted-source states
   assert.match(render({ error: 'Retrieval failed' }), /Retrieval failed/);
 });
 
-test('external sources always show the unimplemented category without fabricated websites', () => {
+test('legacy answers show unrecorded external retrieval without fabricated websites', () => {
   const rendered = html(response());
-  assert.match(rendered, /External web sources/); assert.match(rendered, /External web · Not implemented/);
+  assert.match(rendered, /External web sources/); assert.match(rendered, /Web-search execution was not recorded/);
   assert.match(rendered, /URLs added to the index are indexed documents/);
   assert(!rendered.includes('https://'));
 });

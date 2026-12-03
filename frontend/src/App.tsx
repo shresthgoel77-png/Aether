@@ -26,6 +26,7 @@ import { EvaluationPage } from "./components/EvaluationPage";
 import { PipelinePanel } from "./components/PipelinePanel";
 import { SourceRow } from "./components/SourceRow";
 import { SourcesPage } from "./components/SourcesPage";
+import { ExternalSources, WebSearchStatus } from "./components/ExternalSources";
 import type { AskResponse, Latencies, Match, RackSource, SpaceSnapshot, VerificationState } from "./types";
 
 export default function App() {
@@ -39,6 +40,7 @@ export default function App() {
   const [question, setQuestion] = useState("How does Gemini Embedding 2 help agentic RAG across modalities?");
   const [answer, setAnswer] = useState("");
   const [attribution, setAttribution] = useState<AskResponse | null>(null);
+  const [webSearchEnabled, setWebSearchEnabled] = useState(false);
   const [matches, setMatches] = useState<Match[]>([]);
   const [trace, setTrace] = useState<AskResponse["trace"]>([]);
   const [strategy, setStrategy] = useState<string | null>(null);
@@ -253,7 +255,7 @@ export default function App() {
       const res = await fetch(`${API}/ask`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question, top_k: 6, source_ids: selectedSourceIds }),
+        body: JSON.stringify({ question, top_k: 6, source_ids: selectedSourceIds, web_search: webSearchEnabled }),
       });
       const data: AskResponse = await res.json();
       if (!res.ok) throw new Error((data as unknown as { detail?: string }).detail || "Question failed.");
@@ -275,6 +277,7 @@ export default function App() {
       setLatencies(data.latencies ?? {
         retrieval_latency: data.retrieval_latency,
         reranking_latency: data.reranking_latency,
+        web_search_latency: data.web_search_latency,
         generation_latency: data.generation_latency,
         verification_latency: data.verification_latency,
         total_latency: data.total_latency,
@@ -532,7 +535,7 @@ export default function App() {
           </section>
         </aside>
 
-        <section className="panel qa-panel">
+        <section className="panel qa-panel qa-with-web">
           <div className="panel-heading">
             <div>
               <h2>Q&A</h2>
@@ -542,6 +545,10 @@ export default function App() {
           </div>
           <label className="field-label">Question</label>
           <textarea className="question-box" value={question} onChange={(event) => setQuestion(event.target.value)} aria-label="Question" />
+          <label className="web-search-control">
+            <input type="checkbox" checked={webSearchEnabled} onChange={event => setWebSearchEnabled(event.target.checked)} />
+            <span>Web Search <small>Only if indexed evidence is insufficient; sends your question to the search provider.</small></span>
+          </label>
           <button className="primary-button" onClick={askQuestion} disabled={isAsking}>
             {isAsking ? <Loader2 className="spin" size={16} /> : <Send size={16} />} Ask question
           </button>
@@ -550,9 +557,13 @@ export default function App() {
               {qaError || qaStatus}
             </div>
           )}
+          {attribution && <WebSearchStatus response={attribution} />}
           <div className="answer-box prominent-answer">
             <MessageSquare size={16} />
-            <AnswerContent answer={answer} />
+            <div>
+              <AnswerContent answer={answer} externalEvidence={attribution?.external_generation_evidence} />
+              {attribution && (attribution.external_results?.length ?? 0) > 0 && <ExternalSources response={attribution} compact />}
+            </div>
           </div>
         </section>
 
@@ -590,6 +601,7 @@ export default function App() {
             rerankFallback={rerankFallback}
             rerankReason={rerankReason}
             verification={verification}
+            verificationScope={attribution?.verification_scope}
             insufficient={insufficient}
             hasAsked={hasAsked}
           />

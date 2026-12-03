@@ -38,6 +38,7 @@ from query_router import (
 )
 from reranker import RERANK_CANDIDATE_K, RERANK_FINAL_K, rerank_and_select
 from verifier import run_verification
+from web_search import WEB_EVIDENCE_INSTRUCTION, normalize_web_citations, retrieve_web_evidence
 
 SETUP_ERROR = ""
 
@@ -100,6 +101,7 @@ class AskRequest(BaseModel):
         default=None,
         description="Omitted or null searches all sources; [] selects no evidence; IDs restrict retrieval.",
     )
+    web_search: bool = Field(default=False, strict=True, description="Search the web only if indexed evidence is insufficient.")
 
 
 def _extract_text_from_html(html: str) -> str:
@@ -155,6 +157,8 @@ async def _run_adk_agent(
         return retrieval
 
     request_agent = build_agent(retrieve_relevant_context)
+    if retrieval.get("external_evidence"):
+        request_agent.instruction += WEB_EVIDENCE_INSTRUCTION
     request_runner = Runner(agent=request_agent, app_name=APP_NAME, session_service=session_service)
     session = await session_service.create_session(app_name=APP_NAME, user_id=USER_ID)
     instruction = (
@@ -230,6 +234,8 @@ async def _run_groq_adk_agent(question, retrieval, insufficient_evidence=False, 
         return retrieval
 
     agent = build_agent(retrieve_relevant_context, model=model)
+    if retrieval.get("external_evidence"):
+        agent.instruction += WEB_EVIDENCE_INSTRUCTION
 
     def before_model(callback_context, llm_request):
         remaining = check()
@@ -837,9 +843,21 @@ async def ask(req: AskRequest):
     latencies["reranking_latency"] = round((time.perf_counter() - rerank_start) * 1000.0, 2)
     evidence = outcome["evidence"]
 
-    insufficient = not evidence_is_sufficient(evidence, ROUTER_RELEVANCE_THRESHOLD)
+    indexed_insufficient = not evidence_is_sufficient(evidence, ROUTER_RELEVANCE_THRESHOLD)
+    web_data = None
+    # Legacy requests retain their response/trace shape and make no web calls.
+    if "web_search" in req.model_fields_set:
+        web_start = time.perf_counter()
+        web_data = await retrieve_web_evidence(
+            req.question, enabled=req.web_search, indexed_sufficient=not indexed_insufficient,
+        )
+        latencies["web_search_latency"] = round((time.perf_counter() - web_start) * 1000.0, 2)
+    external_evidence = web_data["external_generation_evidence"] if web_data else []
+    insufficient = indexed_insufficient and not external_evidence
     payload_evidence = [] if insufficient else evidence
     retrieval_payload = _evidence_payload(payload_evidence)
+    if external_evidence:
+        retrieval_payload["external_evidence"] = external_evidence
     generation_start = time.perf_counter()
     try:
         generation = await _generate_answer(
@@ -847,7 +865,7 @@ async def ask(req: AskRequest):
         )
     except Exception:
         raise HTTPException(503, UNAVAILABLE_MESSAGE) from None
-    answer = generation.answer
+    answer = normalize_web_citations(generation.answer, external_evidence) if external_evidence else generation.answer
     latencies["generation_latency"] = round((time.perf_counter() - generation_start) * 1000.0, 2)
 
     verification_start = time.perf_counter()
@@ -928,11 +946,15 @@ async def ask(req: AskRequest):
                     (generation.detail + " " if generation.detail else "")
                     + ("Stated that evidence is insufficient to answer the question."
                     if insufficient
-                    else "Generated grounded answer; citations are shown separately")
+                    else "Generated answer from separate indexed and web evidence; web support is not verified."
+                    if external_evidence else "Generated grounded answer; citations are shown separately")
                 ),
             },
         ]
     )
+    if web_data:
+        trace.insert(4, {"agent": "web_search", "status": web_data["web_search"]["status"],
+                         "detail": web_data["web_search"]["reason"]})
     trace.append(
         {
             "agent": "grounding_verifier",
@@ -941,7 +963,7 @@ async def ask(req: AskRequest):
                 verification["reason"]
                 if verification["unavailable"]
                 else (
-                    f"Heuristic check: grounded={verification['grounded']} "
+                    f"{'Heuristic check (indexed evidence only)' if web_data else 'Heuristic check'}: grounded={verification['grounded']} "
                     f"score={verification['score']}; not a guarantee of correctness."
                 )
             ),
@@ -953,7 +975,7 @@ async def ask(req: AskRequest):
         "query": req.question,
         "matches": matches,
         # Exact packet handed to answer synthesis (also available to ADK tools).
-        # Keep separate from matches: insufficient retrieval is never supplied.
+        # Keep separate from matches: wholly insufficient context is withheld.
         "generation_evidence": retrieval_payload["matches"],
         "candidates": [
             {
@@ -983,6 +1005,11 @@ async def ask(req: AskRequest):
         "verification_latency": latencies["verification_latency"],
         "total_latency": latencies["total_latency"],
     }
+    if web_data:
+        response.update(web_data)
+        response["indexed_insufficient_evidence"] = indexed_insufficient
+        response["verification_scope"] = "indexed_only"
+        response["web_search_latency"] = latencies["web_search_latency"]
     if verification["unavailable"]:
         response["verification_unavailable"] = verification["reason"]
     else:

@@ -13,6 +13,7 @@ export function PipelinePanel({
   rerankFallback,
   rerankReason,
   verification,
+  verificationScope,
   insufficient,
   hasAsked,
 }: {
@@ -26,6 +27,7 @@ export function PipelinePanel({
   rerankFallback: boolean | null;
   rerankReason: string;
   verification: VerificationState | null;
+  verificationScope?: "indexed_only";
   insufficient: boolean | null;
   hasAsked: boolean;
 }) {
@@ -47,6 +49,7 @@ export function PipelinePanel({
     ["Routing", latencies?.routing_latency],
     ["Retrieval", latencies?.retrieval_latency],
     ["Reranking", latencies?.reranking_latency],
+    ...(latencies?.web_search_latency === undefined ? [] : [["Web search", latencies.web_search_latency] as [string, number]]),
     ["Generation", latencies?.generation_latency],
     ["Verification", latencies?.verification_latency],
   ];
@@ -102,6 +105,7 @@ export function PipelinePanel({
           </div>
         </div>
         <div className="trace-row">
+          {verificationScope === "indexed_only" && <p>Indexed-only verification. External web support is not verified by this check.</p>}
           <span>
             {verification == null || verification.unavailable
               ? "verification unavailable"

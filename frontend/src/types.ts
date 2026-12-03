@@ -59,9 +59,35 @@ export type Latencies = {
   routing_latency?: number;
   retrieval_latency?: number;
   reranking_latency?: number;
+  web_search_latency?: number;
   generation_latency?: number;
   verification_latency?: number;
   total_latency?: number;
+};
+
+export type ExternalResult = {
+  id: string;
+  title: string;
+  url: string;
+  content: string;
+  score?: number | null;
+  retrieved_at?: string;
+  published_date?: string;
+};
+
+export type ExternalGenerationEvidence = {
+  citation: string;
+  source: string;
+  url: string;
+  evidence: string;
+  metadata?: Record<string, unknown>;
+};
+
+export type WebSearchState = {
+  enabled: boolean;
+  provider: string;
+  status: "skipped" | "executed" | "unavailable" | "failed";
+  reason: string;
 };
 
 export type CandidateScore = {
@@ -85,6 +111,11 @@ export type AskResponse = {
   query?: string;
   matches: Match[];
   generation_evidence?: GenerationEvidence[];
+  web_search?: WebSearchState;
+  external_results?: ExternalResult[];
+  external_generation_evidence?: ExternalGenerationEvidence[];
+  indexed_insufficient_evidence?: boolean;
+  verification_scope?: "indexed_only";
   candidates?: CandidateScore[];
   candidate_count?: number;
   reranked?: boolean;
@@ -101,6 +132,7 @@ export type AskResponse = {
   latencies?: Latencies;
   retrieval_latency?: number;
   reranking_latency?: number;
+  web_search_latency?: number;
   generation_latency?: number;
   verification_latency?: number;
   total_latency?: number;

@@ -1,7 +1,8 @@
-import { BookOpen, Globe, Layers } from "lucide-react";
+import { BookOpen, Layers } from "lucide-react";
 import type { AskResponse, GenerationEvidence, Match, RackSource } from "../types";
 import { evidenceAnchor, evidenceWeight, finite, groupEvidence, pageLabel } from "../lib/attribution";
 import { AnswerContent } from "./AnswerContent";
+import { ExternalSources } from "./ExternalSources";
 
 function score(value: unknown) {
   return finite(value) ? value.toFixed(4) : "Unavailable";
@@ -41,6 +42,7 @@ export function ClaimAttribution({ response }: { response: AskResponse }) {
   return <section className="panel sources-section" aria-labelledby="claim-attribution-heading">
     <h3 id="claim-attribution-heading">Claim-to-evidence attribution</h3>
     <p>These are the existing verifier’s heuristic claim records. They do not prove correctness or establish sentence-level causal attribution.</p>
+    {response.verification_scope === "indexed_only" && <p className="sources-notice">Indexed-only verification: these claims and scores do not validate external web sources. A claim unsupported by indexed evidence may still cite unverified web evidence.</p>}
     {!available ? <p className="sources-notice">Verification unavailable: {response.verification_unavailable || "No verification records returned for this answer."}</p>
       : claims.length === 0 ? <p className="sources-notice">No claim records returned. No claim-to-source relationships can be established.</p>
       : <ol className="source-claims">{claims.map((claim, index) => {
@@ -95,16 +97,18 @@ export function SourcesPage({ active, response, sources, isAsking = false, error
       <section className="panel sources-section sources-answer" aria-labelledby="source-answer-heading">
         <h3 id="source-answer-heading">Current answer</h3>
         <p><strong>Submitted question:</strong> {response.query || "Not recorded"}</p>
-        <AnswerContent answer={response.answer} />
+        <AnswerContent answer={response.answer} externalEvidence={response.external_generation_evidence} />
         <div className="sources-counts">
           <span>{groups.length} indexed documents</span>
           <span>{response.matches.length} final retrieved chunks</span>
-          <span>{known ? generation.length : "Unknown"} chunks supplied to generation</span>
+          <span>{known ? generation.length : "Unknown"} indexed chunks supplied to generation</span>
+          {response.external_generation_evidence && <span>{response.external_generation_evidence.length} external passages supplied to generation</span>}
         </div>
         <p>The generation packet is the evidence handed to answer synthesis, including its ADK retrieval tool. Provider adapters may sanitize text; this does not prove the model consumed or used every passage.</p>
+        {response.indexed_insufficient_evidence && !response.insufficient_evidence && <p className="sources-notice">Indexed evidence alone was insufficient. External evidence was supplied as supplemental context alongside any selected indexed passages.</p>}
         {response.insufficient_evidence && <p className="sources-notice">Insufficient evidence. Retrieved chunks were withheld from answer generation and must not be treated as support for this answer.</p>}
         {!known && <p className="sources-notice">Generation evidence was not recorded by this backend. Retrieved evidence is not assumed to have reached generation.</p>}
-        {known && generation.length === 0 && <p className="sources-notice">No evidence was supplied to answer generation.</p>}
+        {known && generation.length === 0 && !(response.external_generation_evidence?.length) && <p className="sources-notice">No evidence was supplied to answer generation.</p>}
       </section>
 
       <section className="panel sources-section" aria-labelledby="indexed-utilization-heading">
@@ -139,10 +143,6 @@ export function SourcesPage({ active, response, sources, isAsking = false, error
       </section>
       <ClaimAttribution response={response} />
     </>}
-    <section className="panel sources-section sources-external" aria-labelledby="external-sources-heading">
-      <h3 id="external-sources-heading"><Globe size={18} /> External web sources</h3>
-      <span className="source-badge external">External web · Not implemented</span>
-      <p>Web retrieval (Phase D) is not implemented. No external web sources were retrieved for this answer. URLs added to the index are indexed documents, not live web-search results.</p>
-    </section>
+    <ExternalSources response={response} />
   </section>;
 }

@@ -26,6 +26,7 @@ from failover import (
     status_code,
 )
 from groq_client import DEFAULT_REASONING_BUFFER_TOKENS, GroqClientWrapper, MIN_TIMEOUT_SECONDS
+from web_search import WEB_EVIDENCE_INSTRUCTION
 
 
 GENERATION_MODEL = "gemini-3-flash-preview"  # The unchanged ADK agent's model.
@@ -106,10 +107,20 @@ def _evidence_prompt(question: str, retrieval_payload: dict[str, Any], insuffici
                     if isinstance(page_number, int) and not isinstance(page_number, bool):
                         record["page_number"] = page_number
                 evidence.append(record)
-    insufficient = insufficient or not evidence
-    return json.dumps({
+    external = []
+    if not insufficient:
+        for item in retrieval_payload.get("external_evidence") or []:
+            text = _safe_text(item.get("evidence"))
+            if text:
+                external.append({"citation": item["citation"], "source": _safe_text(item.get("source")),
+                                 "url": item["url"], "evidence": text})
+    insufficient = insufficient or not (evidence or external)
+    packet = {
         "question": _safe_text(question), "insufficient_evidence": insufficient, "evidence": evidence,
-    }, ensure_ascii=False), insufficient
+    }
+    if external:
+        packet["external_evidence"] = external
+    return json.dumps(packet, ensure_ascii=False), insufficient
 
 
 def _usable(answer: Any) -> bool:
@@ -123,8 +134,10 @@ def _clean_fallback(answer: str, retrieval_payload: dict[str, Any]) -> str:
         citation = item.get("citation") if isinstance(item, dict) else None
         if isinstance(citation, str) and len(citation) >= 3 and not citation.isalnum():
             answer = re.sub(r"(?<!\w)" + re.escape(citation) + r"(?!\w)", "", answer)
-    answer = re.sub(r"\[([^\]\n]+)\]\([^\)\n]+\)", r"\1", answer)
-    answer = re.sub(r"\[[^\]\n]*\]", "", answer)
+    external_ids = {item["citation"] for item in retrieval_payload.get("external_evidence") or []}
+    answer = re.sub(r"\[([^\]\n]+)\]\([^\)\n]+\)", lambda match:
+                    f"[{match[1]}]" if match[1] in external_ids else match[1], answer)
+    answer = re.sub(r"\[([^\]\n]*)\]", lambda match: match[0] if match[1] in external_ids else "", answer)
     answer = re.sub(r"(?m)^\s*\*\s+", "- ", answer)
     return answer.strip()
 
@@ -221,7 +234,7 @@ class AnswerFallback:
                         return groq.generate(
                             prompt,
                             stage="generation",
-                            system_instruction=SYSTEM_INSTRUCTION,
+                            system_instruction=SYSTEM_INSTRUCTION + (WEB_EVIDENCE_INSTRUCTION if retrieval_payload.get("external_evidence") else ""),
                             temperature=0.25,
                             max_completion_tokens=900 + DEFAULT_REASONING_BUFFER_TOKENS,
                             timeout=remaining,
