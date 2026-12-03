@@ -17,6 +17,13 @@ from typing import Any
 from google import genai
 from google.genai import types
 
+from image_assets import ImageAssets
+from image_understanding import (
+    GeminiImageUnderstanding, IMAGE_EXTENSIONS, IMAGE_INGESTION_TIMEOUT, IMAGE_MAX_BYTES, IMAGE_SCHEMA_VERSION,
+    ImageExtraction, QUERY_IMAGE_BYTE_LIMIT, QUERY_IMAGE_LIMIT, VISION_QUERY_TIMEOUT,
+    VisionUnavailable, extraction_sections, image_candidate, native_embedding_image, validate_image,
+)
+
 try:
     from .failover import (
         FailoverDeadlineExceeded,
@@ -204,6 +211,8 @@ class MultimodalRagStore:
         self._random: Callable[[], float] = random.random
 
         self.persist_directory = os.getenv("CHROMA_PERSIST_DIRECTORY", str(DEFAULT_CHROMA_DIR))
+        self.image_assets = ImageAssets(Path(self.persist_directory).expanduser() / "image_assets")
+        self.image_understanding = GeminiImageUnderstanding(self.client)
         self.chroma_error: str | None = None
         self._chroma_client: Any = None
         self._collection: Any = None
@@ -242,7 +251,9 @@ class MultimodalRagStore:
             return
 
         try:
+            self.image_assets.recover(self._collection)
             self._reload_from_chroma()
+            self.image_assets.cleanup({source.metadata.get("image_asset", "") for source in self.sources})
         except Exception as exc:
             self.chroma_error = (
                 f"ChromaDB could not be read from CHROMA_PERSIST_DIRECTORY={self.persist_directory!r}: {exc}"
@@ -815,6 +826,8 @@ class MultimodalRagStore:
     def add_file_source(self, title: str, data: bytes, mime_type: str, notes: str = "") -> RackSource:
         with self._lock:
             self._require_collection()
+            if image_candidate(mime_type, title, data):
+                return self._add_image_source(title, data, mime_type, notes)
             modality = self._modality_from_mime(mime_type)
             title = title.strip() or "Uploaded source"
             source_id = self._source_id_for_file(title, data, mime_type, notes, modality)
@@ -906,6 +919,143 @@ class MultimodalRagStore:
                 vectors=[vector],
                 seed=False,
             )
+
+    def _add_image_source(self, title: str, data: bytes, mime_type: str, notes: str) -> RackSource:
+        image_info = validate_image(data, mime_type)
+        deadline = self._clock() + IMAGE_INGESTION_TIMEOUT
+        def check_deadline():
+            if self._clock() >= deadline:
+                raise TimeoutError("Image ingestion exceeded its 120-second processing deadline. Please retry.")
+        title = title.strip() or "Uploaded source"
+        source_id = self._source_id_for_file(title, data, mime_type, notes, "image")
+        # No writes until extraction and every embedding have succeeded.
+        extraction = ImageExtraction.model_validate(self.image_understanding.extract(data, mime_type))
+        image_hash = hashlib.sha256(data).hexdigest()
+
+        reference = {
+            "image_source_id": source_id,
+            "image_sha256": image_hash,
+            "image_url": f"/sources/{source_id}/image",
+            "visual_evidence_version": IMAGE_SCHEMA_VERSION,
+            "vision_model": self.image_understanding.model,
+            "text_extraction_method": "gemini-vision",
+            "visual_observation": True,
+        }
+        source_metadata = {
+            **image_info, **reference,
+            "image_asset": f"{source_id}.{IMAGE_EXTENSIONS[mime_type]}",
+            "embedding_path": "gemini-native-image+extracted-text",
+            "annotation_blended": False,
+            "visual_extraction": extraction.model_dump(),
+            "uploader_notes": _clean_text(notes),  # Metadata only; never visual evidence.
+        }
+        check_deadline()
+        embedding_data, embedding_mime = native_embedding_image(data, mime_type)
+        source_metadata["embedding_mime_type"] = embedding_mime
+        native_vector, native_path = self._embed_file(embedding_data, embedding_mime, title, "", deadline=deadline)
+        chunk_texts = ["Native image; visual overview: " + extraction.description[:1500]]
+        chunk_metadatas = [{**reference, "mime_type": mime_type, "evidence_type": "image_native",
+                            "native_multimodal": True, "embedding_path": native_path, "embedding_mime_type": embedding_mime}]
+        vectors = [native_vector]
+        for evidence_type, section in extraction_sections(extraction):
+            for text in _chunk_text(section):
+                check_deadline()
+                chunk_texts.append(text)
+                chunk_metadatas.append({**reference, "mime_type": mime_type, "evidence_type": evidence_type,
+                                        "native_multimodal": False, "embedding_path": "gemini-text-chunks"})
+                vectors.append(self._embed_text(text, "task: retrieval document", deadline=deadline))
+        for vector in vectors:
+            self._validate_vector(vector)
+            if not all(math.isfinite(value) for value in vector):
+                raise ValueError("Image embeddings must contain finite values.")
+        try:
+            check_deadline()
+            return self.image_assets.commit(
+                self._require_collection(), source_id, data, mime_type,
+                lambda: self._ingest_chunks(
+                    source_id=source_id, title=title, modality="image", summary=extraction.description[:220],
+                    chunk_texts=chunk_texts, chunk_metadatas=chunk_metadatas,
+                    source_metadata=source_metadata, vectors=vectors, seed=False,
+                ),
+            )
+        except Exception:
+            self._recover_image_failure()
+            raise
+
+    def _recover_image_failure(self) -> None:
+        try:
+            self.image_assets.recover(self._collection)
+            self._reload_from_chroma()
+        except Exception:
+            # Never serve a potentially partial index while its rollback is pending.
+            self.chroma_error = "Image storage recovery is pending. Restore storage access and restart the backend."
+
+    def read_image(self, source_id: str) -> tuple[bytes, str]:
+        with self._lock:
+            self._require_collection()
+            source = next((item for item in self.sources if item.id == source_id and item.modality == "image"), None)
+            if source is None or not source.metadata.get("image_asset"):
+                raise ValueError("Original image is unavailable. Re-upload legacy images for visual analysis.")
+            path = self.image_assets.path(source.metadata["image_asset"])
+            with path.open("rb") as handle:
+                data = handle.read(IMAGE_MAX_BYTES + 1)
+            if len(data) > IMAGE_MAX_BYTES or hashlib.sha256(data).hexdigest() != source.metadata.get("image_sha256"):
+                raise ValueError("Stored image failed its integrity check. Re-upload the image.")
+            return data, source.metadata["mime_type"]
+
+    def analyze_images(self, question: str, evidence: list[dict[str, Any]], source_ids: list[str] | None = None):
+        """Read only selected, retrieved originals. No query-time index mutations."""
+        enriched = [{**item, "metadata": dict(item.get("metadata") or {})} for item in evidence]
+        selected = set(source_ids) if source_ids is not None else None
+        seen: set[str] = set()
+        results: list[dict[str, Any]] = []
+        deadline = time.monotonic() + VISION_QUERY_TIMEOUT
+        byte_count = 0
+        analyzed = 0
+        relevant = False
+        for item in enriched:
+            source_id = item["source_id"]
+            if item["modality"] != "image" or source_id in seen:
+                continue
+            seen.add(source_id)
+            result = {"source_id": source_id, "citation": item["id"], "model": self.image_understanding.model}
+            results.append(result)
+            if selected is not None and source_id not in selected:
+                result.update(status="skipped", reason="Image is outside the selected sources.")
+                continue
+            if analyzed >= QUERY_IMAGE_LIMIT or time.monotonic() >= deadline:
+                result.update(status="skipped", reason="Query-time image count or time limit reached.")
+                continue
+            try:
+                with self._lock:
+                    # Do not trust a synthesized candidate to request arbitrary disk content.
+                    if not any(chunk.id == item["id"] and chunk.source_id == source_id for chunk in self.chunks):
+                        raise ValueError("Image evidence is no longer indexed.")
+                    data, mime_type = self.read_image(source_id)
+                if byte_count + len(data) > QUERY_IMAGE_BYTE_LIMIT:
+                    result.update(status="skipped", reason="Query-time image byte limit reached.")
+                    continue
+                byte_count += len(data)
+                analyzed += 1
+                observation = self.image_understanding.observe(data, mime_type, question, deadline - time.monotonic())
+                if observation.relevant:
+                    details = "\n".join(observation.observations)
+                    if observation.uncertainties:
+                        details += "\nUncertainties: " + "; ".join(observation.uncertainties)
+                    item["text"] += "\nQuery-time visual observations (model-generated; not independently verified):\n" + details
+                    item["metadata"].update(query_visual_analysis=True, query_visual_model=self.image_understanding.model)
+                    relevant = True
+                result.update(status="complete", reason=("Relevant visual observations supplied to generation."
+                              if observation.relevant else "No relevant readable visual details found."))
+            except VisionUnavailable as exc:
+                result.update(status="unavailable", reason=f"{exc} Using indexed visual evidence only.")
+            except (ValueError, OSError):
+                result.update(status="unavailable", reason="Original image unavailable. Re-upload the original image for visual inspection; notes are optional.")
+            except Exception:
+                # Existing extracted evidence remains usable on missing originals/provider failure.
+                result.update(status="unavailable", reason="Visual reinspection unavailable; using indexed evidence only.")
+        return enriched, {"results": results, "relevant": relevant, "max_images": QUERY_IMAGE_LIMIT,
+                          "observations_independently_verified": False}
 
     def _ingest_chunks(
         self,
@@ -1032,7 +1182,14 @@ class MultimodalRagStore:
             if source is None:
                 return False
 
-            self._delete_chroma_chunks_for_source(collection, source_id)
+            if source.modality == "image" and source.metadata.get("image_asset"):
+                try:
+                    self.image_assets.remove(collection, source_id, source.metadata["image_asset"])
+                except Exception:
+                    self._recover_image_failure()
+                    raise
+            else:
+                self._delete_chroma_chunks_for_source(collection, source_id)
             self.sources = [item for item in self.sources if item.id != source_id]
             self.chunks = [chunk for chunk in self.chunks if chunk.source_id != source_id]
             self._deleted_source_ids.add(source_id)

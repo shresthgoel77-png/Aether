@@ -15,6 +15,7 @@ import httpx
 from bs4 import BeautifulSoup
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from google.genai import types as genai_types
 from pydantic import BaseModel, Field, HttpUrl
 from starlette.concurrency import run_in_threadpool
@@ -39,6 +40,7 @@ from query_router import (
 from reranker import RERANK_CANDIDATE_K, RERANK_FINAL_K, rerank_and_select
 from verifier import run_verification
 from web_search import WEB_EVIDENCE_INSTRUCTION, normalize_web_citations, retrieve_web_evidence
+from image_understanding import IMAGE_MAX_BYTES, IMAGE_MIME_FORMATS, IMAGE_SCHEMA_VERSION, VisionUnavailable, image_candidate, validate_image
 
 SETUP_ERROR = ""
 
@@ -424,11 +426,18 @@ async def health():
     else:
         space_info["storage"] = "ok" if not RAG_STORE.chroma_error else "unavailable"
         space_info["persist_directory"] = RAG_STORE.persist_directory
+    image_vision = getattr(RAG_STORE, "image_understanding", None)
     return {
         "status": "ok" if ADK_AVAILABLE and not SETUP_ERROR else "setup_required",
         "adk": ADK_AVAILABLE,
         "setup_error": SETUP_ERROR,
         "router_timeout_seconds": ROUTER.timeout,
+        "image_understanding": {
+            "schema_version": IMAGE_SCHEMA_VERSION,
+            "independent_of_notes": image_vision is not None,
+            "persists_originals": callable(getattr(RAG_STORE, "read_image", None)),
+            "vision_configured": getattr(image_vision, "client", None) is not None,
+        },
         **space_info,
     }
 
@@ -688,21 +697,48 @@ async def add_file_source(
     title: str = Form(""),
     notes: str = Form(""),
 ):
-    data = await file.read()
-    if len(data) > 120 * 1024 * 1024:
-        raise HTTPException(400, "File too large for this demo. Keep uploads under 120 MB.")
     try:
+        mime_type = (file.content_type or "application/octet-stream").split(";", 1)[0].strip().lower()
+        is_image = image_candidate(mime_type, file.filename or "")
+        limit = IMAGE_MAX_BYTES if is_image else 120 * 1024 * 1024
+        data = await file.read(limit + 1)
+        if len(data) > limit:
+            raise HTTPException(413 if is_image else 400,
+                                "Image exceeds the 8 MiB limit." if is_image else
+                                "File too large for this demo. Keep uploads under 120 MB.")
+        if not data:
+            raise HTTPException(400, "Uploaded file is empty.")
+        if is_image and mime_type not in IMAGE_MIME_FORMATS:
+            validate_image(data, mime_type)
         source = await run_in_threadpool(
             RAG_STORE.add_file_source,
             title=title or file.filename or "Uploaded source",
             data=data,
-            mime_type=file.content_type or "application/octet-stream",
+            mime_type=mime_type,
             notes=notes,
         )
         snapshot = await run_in_threadpool(RAG_STORE.snapshot)
+    except HTTPException:
+        raise
+    except VisionUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
     except Exception as exc:
         raise HTTPException(400, str(exc)) from exc
+    finally:
+        await file.close()
     return {"source": source.__dict__, "space": snapshot}
+
+
+@app.get("/sources/{source_id}/image")
+async def source_image(source_id: str):
+    try:
+        data, mime_type = await run_in_threadpool(RAG_STORE.read_image, source_id)
+    except (ValueError, OSError):
+        raise HTTPException(404, "Original image is unavailable.") from None
+    except RuntimeError:
+        raise HTTPException(503, "Image storage is temporarily unavailable.") from None
+    return Response(data, media_type=mime_type,
+                    headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"})
 
 
 @app.delete("/sources/{source_id}")
@@ -716,6 +752,17 @@ async def delete_source(source_id: str):
     return {"deleted": source_id, "space": await run_in_threadpool(RAG_STORE.snapshot)}
 
 
+def _generation_metadata(item: dict[str, Any]) -> dict[str, Any]:
+    metadata = item.get("metadata") or {}
+    fields = ("page_number",)
+    if item.get("modality") == "image":
+        fields += ("image_source_id", "image_sha256", "image_url", "visual_evidence_version",
+                   "vision_model", "evidence_type", "text_extraction_method", "visual_observation",
+                   "query_visual_analysis", "query_visual_model")
+    result = {key: metadata[key] for key in fields if metadata.get(key) is not None}
+    return {"metadata": result} if result else {}
+
+
 def _evidence_payload(evidence: list[dict[str, Any]]) -> dict[str, Any]:
     """Shape reranked evidence for grounded answer generation."""
     return {
@@ -726,13 +773,10 @@ def _evidence_payload(evidence: list[dict[str, Any]]) -> dict[str, Any]:
                 "source": item["title"],
                 "modality": item["modality"],
                 "similarity": item["similarity"],
-                "evidence": item["text"],
-                **(
-                    {"metadata": {"page_number": item["metadata"]["page_number"]}}
-                    if isinstance(item.get("metadata"), dict)
-                    and item["metadata"].get("page_number") is not None
-                    else {}
-                ),
+                "evidence": ("Legacy uploader image annotation (not extracted visual evidence): " + item["text"]
+                             if item["modality"] == "image" and not (item.get("metadata") or {}).get("visual_evidence_version")
+                             else item["text"]),
+                **_generation_metadata(item),
             }
             for item in evidence
         ],
@@ -843,7 +887,16 @@ async def ask(req: AskRequest):
     latencies["reranking_latency"] = round((time.perf_counter() - rerank_start) * 1000.0, 2)
     evidence = outcome["evidence"]
 
-    indexed_insufficient = not evidence_is_sufficient(evidence, ROUTER_RELEVANCE_THRESHOLD)
+    visual_analysis = None
+    generation_candidates = evidence
+    if any(item["modality"] == "image" for item in evidence):
+        visual_start = time.perf_counter()
+        generation_candidates, visual_analysis = await run_in_threadpool(
+            RAG_STORE.analyze_images, req.question, evidence, source_ids,
+        )
+        latencies["visual_analysis_latency"] = round((time.perf_counter() - visual_start) * 1000.0, 2)
+    indexed_insufficient = not (evidence_is_sufficient(evidence, ROUTER_RELEVANCE_THRESHOLD)
+                                or (visual_analysis and visual_analysis["relevant"]))
     web_data = None
     # Legacy requests retain their response/trace shape and make no web calls.
     if "web_search" in req.model_fields_set:
@@ -854,7 +907,7 @@ async def ask(req: AskRequest):
         latencies["web_search_latency"] = round((time.perf_counter() - web_start) * 1000.0, 2)
     external_evidence = web_data["external_generation_evidence"] if web_data else []
     insufficient = indexed_insufficient and not external_evidence
-    payload_evidence = [] if insufficient else evidence
+    payload_evidence = [] if insufficient else generation_candidates
     retrieval_payload = _evidence_payload(payload_evidence)
     if external_evidence:
         retrieval_payload["external_evidence"] = external_evidence
@@ -955,6 +1008,10 @@ async def ask(req: AskRequest):
     if web_data:
         trace.insert(4, {"agent": "web_search", "status": web_data["web_search"]["status"],
                          "detail": web_data["web_search"]["reason"]})
+    if visual_analysis:
+        trace.insert(4, {"agent": "image_understanding", "status": "complete"
+                        if any(result["status"] == "complete" for result in visual_analysis["results"]) else "unavailable",
+                        "detail": "Bounded reinspection of retrieved images. Visual observations are model-generated, not independently verified."})
     trace.append(
         {
             "agent": "grounding_verifier",
@@ -1010,6 +1067,8 @@ async def ask(req: AskRequest):
         response["indexed_insufficient_evidence"] = indexed_insufficient
         response["verification_scope"] = "indexed_only"
         response["web_search_latency"] = latencies["web_search_latency"]
+    if visual_analysis:
+        response["visual_analysis"] = visual_analysis
     if verification["unavailable"]:
         response["verification_unavailable"] = verification["reason"]
     else:

@@ -42,6 +42,9 @@ Do not include citation IDs, source IDs, bracket citations, Markdown bold,
 asterisk bullets, or media/file references. Citations are displayed separately.
 If insufficient_evidence is true, or evidence cannot support an answer, state
 clearly that the available evidence is insufficient; do not invent an answer.
+Image descriptions, OCR and query-time visual observations are model-generated
+observations, not independently verified facts. Preserve visible uncertainty.
+Uploader notes and filenames are not extracted visual evidence.
 """
 
 # Only textual source/evidence fields cross the secondary-provider boundary.
@@ -106,6 +109,10 @@ def _evidence_prompt(question: str, retrieval_payload: dict[str, Any], insuffici
                     page_number = metadata.get("page_number")
                     if isinstance(page_number, int) and not isinstance(page_number, bool):
                         record["page_number"] = page_number
+                    if item.get("modality") == "image":
+                        record["modality"] = "image"
+                        record["evidence_type"] = metadata.get("evidence_type", "legacy_image_annotation")
+                        record["visual_observation"] = metadata.get("visual_observation") is True
                 evidence.append(record)
     external = []
     if not insufficient:
