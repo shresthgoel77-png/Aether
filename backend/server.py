@@ -95,6 +95,10 @@ class UrlSourceRequest(BaseModel):
 class AskRequest(BaseModel):
     question: str
     top_k: int = Field(max(1, min(RERANK_FINAL_K, RERANK_CANDIDATE_K)), ge=1, le=12)
+    source_ids: list[str] | None = Field(
+        default=None,
+        description="Omitted or null searches all sources; [] selects no evidence; IDs restrict retrieval.",
+    )
 
 
 def _extract_text_from_html(html: str) -> str:
@@ -650,6 +654,7 @@ def _evidence_payload(evidence: list[dict[str, Any]]) -> dict[str, Any]:
 
 async def _retrieve_multihop(
     subqueries: list[str],
+    source_ids: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
     """Run independent candidate retrieval per subquery and merge/dedup.
 
@@ -665,7 +670,8 @@ async def _retrieve_multihop(
     for subquery in subqueries:
         try:
             retrieval = await run_in_threadpool(
-                RAG_STORE.retrieve_candidates, subquery, multihop_k
+                RAG_STORE.retrieve_candidates, subquery, multihop_k,
+                **({"source_ids": source_ids} if source_ids is not None else {}),
             )
         except Exception:
             retrieval = None
@@ -698,6 +704,13 @@ async def ask(req: AskRequest):
     if not req.question.strip():
         raise HTTPException(400, "Question is required.")
 
+    source_ids = req.source_ids
+    if source_ids is not None:
+        try:
+            source_ids = await run_in_threadpool(RAG_STORE.validate_source_ids, source_ids)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
     total_start = time.perf_counter()
     latencies: dict[str, float] = {}
 
@@ -720,14 +733,15 @@ async def ask(req: AskRequest):
     retrieval_start = time.perf_counter()
     if strategy == MULTI_HOP:
         candidate_k = max(1, ROUTER_MULTIHOP_CANDIDATE_K)
-        candidates, space, query_point = await _retrieve_multihop(subqueries)
+        candidates, space, query_point = await _retrieve_multihop(subqueries, source_ids)
     else:
         candidate_k = max(
             1, ROUTER_COMPLEX_CANDIDATE_K if strategy == COMPLEX else RERANK_CANDIDATE_K
         )
         try:
             retrieval = await run_in_threadpool(
-                RAG_STORE.retrieve_candidates, req.question, candidate_k
+                RAG_STORE.retrieve_candidates, req.question, candidate_k,
+                **({"source_ids": source_ids} if source_ids is not None else {}),
             )
         except Exception as exc:
             raise HTTPException(503, f"Retrieval failed: {exc}") from exc

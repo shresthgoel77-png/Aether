@@ -5,16 +5,27 @@ import { modalityIcon } from "../lib/modalityIcon";
 export function SourceRow({
   source,
   isRemoving,
+  isSelected,
+  onToggle,
   onRemove,
 }: {
   source: RackSource;
   isRemoving: boolean;
+  isSelected: boolean;
+  onToggle: (sourceId: string) => void;
   onRemove: (source: RackSource) => void;
 }) {
   const Icon = modalityIcon[source.modality] || Box;
   const embeddingPath = String(source.metadata?.embedding_path || "");
   return (
     <div className="source-row">
+      <input
+        type="checkbox"
+        className="source-selection"
+        checked={isSelected}
+        onChange={() => onToggle(source.id)}
+        aria-label={`Use ${source.title} for retrieval`}
+      />
       <div className={`modality-dot ${source.modality}`}>
         <Icon size={15} />
       </div>

@@ -186,6 +186,7 @@ class MultimodalRagStore:
         self.api_key = os.getenv("GOOGLE_API_KEY", "")
         self.client = genai.Client(api_key=self.api_key) if self.api_key else None
         self.sources: list[RackSource] = []
+        self._deleted_source_ids: set[str] = set()
         self.chunks: list[RackChunk] = []
         self.events: list[dict[str, Any]] = []
         self._lock = threading.RLock()
@@ -1034,6 +1035,7 @@ class MultimodalRagStore:
             self._delete_chroma_chunks_for_source(collection, source_id)
             self.sources = [item for item in self.sources if item.id != source_id]
             self.chunks = [chunk for chunk in self.chunks if chunk.source_id != source_id]
+            self._deleted_source_ids.add(source_id)
             self._emit("source_removed", {"source_id": source_id, "title": source.title})
             return True
 
@@ -1101,7 +1103,18 @@ class MultimodalRagStore:
                 "space": self.snapshot(projections=projections),
             }
 
-    def retrieve_candidates(self, query: str, candidate_k: int = 12) -> dict[str, Any]:
+    def validate_source_ids(self, source_ids: list[str]) -> list[str]:
+        """Reject unknown IDs; selections deleted during this process become empty."""
+        with self._lock:
+            current_ids = {source.id for source in self.sources}
+            unknown = set(source_ids) - current_ids - self._deleted_source_ids
+            if unknown:
+                raise ValueError(f"Unknown source IDs: {', '.join(sorted(unknown))}")
+            return list(dict.fromkeys(sid for sid in source_ids if sid in current_ids))
+
+    def retrieve_candidates(
+        self, query: str, candidate_k: int = 12, source_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
         """Retrieve up to `candidate_k` raw chunk candidates for reranking.
 
         Unlike `search`, which deduplicates matches down to one best source,
@@ -1109,9 +1122,29 @@ class MultimodalRagStore:
         similarity) so the reranking stage can score them individually. It
         shares the same query embedding / PCA projection with `search` so the
         response can keep producing `query_point` and `space` unchanged.
+        `source_ids=None` searches all sources; an empty list retrieves nothing.
+        Explicit selections constrain both vector and lexical ranking.
         """
         with self._lock:
             collection = self._require_collection()
+            if source_ids is not None:
+                source_ids = self.validate_source_ids(source_ids)
+                if not source_ids:
+                    return {
+                        "query": query,
+                        "query_point": {
+                            "id": f"query-{uuid.uuid4().hex[:8]}",
+                            "source_id": "query",
+                            "title": query,
+                            "modality": "query",
+                            "projection": {"x": 0.0, "y": 0.0, "z": 0.0},
+                            "color": MODALITY_COLORS["query"],
+                            "score": 1,
+                            "preview": "No sources selected; query was not embedded.",
+                        },
+                        "candidates": [],
+                        "space": self.snapshot(),
+                    }
             query_vector = self._embed_text(query, "task: question answering | query")
             self._validate_vector(query_vector)
             query_id = f"query-{uuid.uuid4().hex[:8]}"
@@ -1143,6 +1176,7 @@ class MultimodalRagStore:
                 query,
                 query_vector,
                 min(max(0, candidate_k), count),
+                source_ids=source_ids,
             )
             self._emit("query_embedded", {"query": query, "matches": [c["id"] for c in candidates]})
             return {
@@ -1158,14 +1192,20 @@ class MultimodalRagStore:
         except Exception as exc:
             raise RuntimeError(f"ChromaDB failed to count stored chunks: {exc}") from exc
 
-    def _query_collection(self, collection: Any, vector: list[float], n_results: int) -> dict[str, list[Any]]:
+    def _query_collection(
+        self, collection: Any, vector: list[float], n_results: int,
+        source_ids: list[str] | None = None,
+    ) -> dict[str, list[Any]]:
         if n_results <= 0:
+            return {"ids": [], "distances": [], "metadatas": [], "documents": []}
+        if source_ids == []:
             return {"ids": [], "distances": [], "metadatas": [], "documents": []}
         try:
             result = collection.query(
                 query_embeddings=[vector],
                 n_results=n_results,
                 include=["metadatas", "documents", "distances"],
+                **({"where": {"source_id": {"$in": source_ids}}} if source_ids is not None else {}),
             )
         except Exception as exc:
             raise RuntimeError(f"ChromaDB query failed: {exc}") from exc
@@ -1176,14 +1216,16 @@ class MultimodalRagStore:
         query: str,
         query_vector: list[float],
         candidate_k: int,
+        source_ids: list[str] | None = None,
     ) -> list[dict[str, Any]]:
-        if candidate_k <= 0:
+        if candidate_k <= 0 or source_ids == []:
             return []
 
         vector_results = self._query_collection(
             self._require_collection(),
             query_vector,
             min(candidate_k, self._collection_count(self._require_collection())),
+            source_ids=source_ids,
         )
         vector_candidates: dict[str, dict[str, Any]] = {}
         vector_order: list[str] = []
@@ -1206,7 +1248,10 @@ class MultimodalRagStore:
             vector_order.append(chunk_id)
 
         lexical_results: list[tuple[str, float, bool, RackChunk]] = []
+        selected_ids = set(source_ids) if source_ids is not None else None
         for chunk in self.chunks:
+            if selected_ids is not None and chunk.source_id not in selected_ids:
+                continue
             lexical_score, exact_match = _lexical_features(query, chunk.text)
             if lexical_score > 0:
                 lexical_results.append((chunk.id, lexical_score, exact_match, chunk))

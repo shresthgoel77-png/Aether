@@ -29,6 +29,7 @@ import type { AskResponse, Latencies, Match, RackSource, SpaceSnapshot, Verifica
 
 export default function App() {
   const [space, setSpace] = useState<SpaceSnapshot | null>(null);
+  const [selectedSourceIds, setSelectedSourceIds] = useState<string[] | null>(null);
   const [tab, setTab] = useState<"text" | "url" | "file">("text");
   const [title, setTitle] = useState("Gemini Embedding 2 field note");
   const [text, setText] = useState(sampleText);
@@ -155,6 +156,19 @@ export default function App() {
   const pointCount = space?.points.length ?? 0;
   const provider = space?.provider ?? "loading";
 
+  useEffect(() => {
+    if (!space) return;
+    const currentIds = new Set(space.sources.map((source) => source.id));
+    setSelectedSourceIds((current) => current === null ? null : current.filter((id) => currentIds.has(id)));
+  }, [space]);
+
+  function toggleSource(sourceId: string) {
+    setSelectedSourceIds((current) => {
+      const ids = current ?? space?.sources.map((source) => source.id) ?? [];
+      return ids.includes(sourceId) ? ids.filter((id) => id !== sourceId) : [...ids, sourceId];
+    });
+  }
+
   async function refreshSpace() {
     const res = await fetch(`${API}/space`);
     setSpace(await res.json());
@@ -236,7 +250,7 @@ export default function App() {
       const res = await fetch(`${API}/ask`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question, top_k: 6 }),
+        body: JSON.stringify({ question, top_k: 6, source_ids: selectedSourceIds }),
       });
       const data: AskResponse = await res.json();
       if (!res.ok) throw new Error((data as unknown as { detail?: string }).detail || "Question failed.");
@@ -351,8 +365,15 @@ export default function App() {
             <div className="panel-heading source-list-heading">
               <div>
                 <h2>Indexed sources</h2>
-                <p>Remove sources when they should leave the vector space.</p>
+                <p>
+                  {selectedSourceIds === null
+                    ? "Using all sources for the next question."
+                    : `${selectedSourceIds.length} of ${sourceCount} selected for the next question.`}
+                </p>
               </div>
+              <button type="button" className="use-all-sources" onClick={() => setSelectedSourceIds(null)}>
+                Use All Sources
+              </button>
             </div>
             <div className="source-list-scroll">
               {space?.sources.map((source) => (
@@ -360,6 +381,8 @@ export default function App() {
                   source={source}
                   key={source.id}
                   isRemoving={removingSourceId === source.id}
+                  isSelected={selectedSourceIds === null || selectedSourceIds.includes(source.id)}
+                  onToggle={toggleSource}
                   onRemove={removeSource}
                 />
               ))}
