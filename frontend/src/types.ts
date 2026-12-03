@@ -99,32 +99,104 @@ export type AskResponse = {
   verification_unavailable?: string;
 };
 
+export type EvalRetrieval = {
+  answerable_count?: number | null;
+  recall_at_5?: number | null;
+  recall_at_10?: number | null;
+  mrr?: number | null;
+  precision_at_5?: number | null;
+  precision_at_10?: number | null;
+};
+
+export type EvalJudge = {
+  total?: number | null;
+  available?: number | null;
+  unavailable?: number | null;
+  correctness_mean?: number | null;
+  groundedness_mean?: number | null;
+  citation_correctness_mean?: number | null;
+};
+
+export type EvalPipeline = {
+  retrieval?: EvalRetrieval | null;
+  judge?: EvalJudge | null;
+  unanswerable?: { count?: number | null; correctly_handled?: number | null; miscount?: number | null } | null;
+  corpus_drift?: { count?: number | null; questions?: string[] | null } | null;
+  failed_questions?: string[] | null;
+  generation_failed_questions?: string[] | null;
+};
+
+export type EvalQuestion = {
+  question_id: string;
+  question?: string | null;
+  category?: string | null;
+  difficulty?: string | null;
+  expected_answer?: string | null;
+  answer?: string | null;
+  expected_sources?: string[] | null;
+  retrieved_source_ids?: string[] | null;
+  final_evidence_ids?: string[] | null;
+  unanswerable?: boolean | null;
+  insufficient_evidence?: boolean | null;
+  strategy?: string | null;
+  generation_status?: string | null;
+  outcome?: string | null;
+  error?: string | null;
+  metrics?: {
+    retrieval?: EvalRetrieval | null;
+    judge?: {
+      status?: string | null;
+      reason?: string | null;
+      correctness?: number | null;
+      groundedness?: number | null;
+      citation_correctness?: number | null;
+      errors?: string[] | null;
+    } | null;
+  } | null;
+  verification?: {
+    unavailable?: boolean | null;
+    reason?: string | null;
+    grounded?: boolean | null;
+    score?: number | null;
+    unsupported_claims?: string[] | null;
+    errors?: string[] | null;
+  } | null;
+  latency_ms?: Partial<Record<"router_ms" | "retrieval_ms" | "rerank_ms" | "generation_ms" | "verification_ms" | "judge_ms" | "total_ms", number | null>> | null;
+  corpus_drift?: { present?: boolean | null; missing_sources?: string[] | null } | null;
+  unanswerable_result?: { passed?: boolean | null; insufficient_evidence?: boolean | null } | null;
+};
+
+type EvalRunMetadata = {
+  file?: string | null;
+  timestamp?: string | null;
+  benchmark_name?: string | null;
+  benchmark_version?: string | null;
+  question_count?: number | null;
+  api_available?: boolean | null;
+  embedding?: { embedding_provider?: string | null; dimensions?: number | null } | null;
+  errors?: string[] | null;
+  detail_notes?: string[];
+};
+
 export type EvalSummary = {
   benchmark: {
-    name?: string;
-    version?: string;
+    name?: string | null;
+    version?: string | null;
     question_count?: number;
-    counts_by_category?: Record<string, number>;
+    counts_by_category?: Record<string, number | null> | null;
   } | null;
-  latest_run: {
-    file?: string;
-    timestamp?: string;
-    question_count?: number;
-    api_available?: boolean;
-    embedding?: Record<string, unknown>;
-    retrieval?: Record<string, number> | null;
-    judge?: Record<string, number | null> | null;
-    unanswerable?: Record<string, number> | null;
-    corpus_drift?: { count?: number; questions?: string[] } | null;
-  } | null;
-  latest_comparison: {
-    file?: string;
-    timestamp?: string;
-    question_count?: number;
-    baseline?: Record<string, Record<string, number>> | null;
-    improved?: Record<string, Record<string, number>> | null;
-    differences_improved_minus_baseline?: Record<string, number | null> | null;
+  latest_run: (EvalRunMetadata & EvalPipeline & {
+    skip_judge?: boolean | null;
+    judge_model?: string | null;
+    per_question?: EvalQuestion[] | null;
+  }) | null;
+  latest_comparison: (EvalRunMetadata & {
+    baseline?: EvalPipeline | null;
+    improved?: EvalPipeline | null;
+    differences_improved_minus_baseline?: Partial<Record<keyof EvalRetrieval | keyof EvalJudge | "unanswerable_correctly_handled", number | null>> | null;
     corpus_mismatch?: boolean | null;
-  } | null;
+    corpus_warning?: string | null;
+    per_question?: { baseline?: EvalQuestion[] | null; improved?: EvalQuestion[] | null } | null;
+  }) | null;
   notes: string[];
 };

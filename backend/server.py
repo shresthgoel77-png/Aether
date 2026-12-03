@@ -1,6 +1,7 @@
 import asyncio
 import ipaddress
 import json
+import math
 import os
 import socket
 import threading
@@ -436,7 +437,7 @@ def _read_json_file(path: Path) -> dict[str, Any] | None:
     try:
         if not path.is_file():
             return None
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"), parse_constant=lambda _: None)
     except Exception:
         return None
 
@@ -449,6 +450,63 @@ def _latest_file(pattern: str) -> Path | None:
     return files[-1] if files else None
 
 
+def _evaluation_fields(value: Any, schema: Any) -> Any:
+    """Copy only dashboard fields with the recorded type; invalid values stay unavailable."""
+    if isinstance(schema, dict):
+        if not isinstance(value, dict):
+            return None
+        return {key: _evaluation_fields(value.get(key), kind) for key, kind in schema.items()}
+    if isinstance(schema, list):
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            return None
+        return value
+    if schema is float:
+        return value if type(value) in (int, float) and math.isfinite(value) else None
+    return value if type(value) is schema else None
+
+
+_EVALUATION_QUESTION_FIELDS = {
+    **dict.fromkeys(("question_id", "question", "category", "difficulty", "expected_answer",
+                     "answer", "strategy", "generation_status", "outcome", "error"), str),
+    **dict.fromkeys(("expected_sources", "retrieved_source_ids", "final_evidence_ids"), [str]),
+    **dict.fromkeys(("unanswerable", "insufficient_evidence"), bool),
+    "metrics": {
+        "retrieval": dict.fromkeys(("recall_at_5", "recall_at_10", "mrr", "precision_at_5", "precision_at_10"), float),
+        "judge": {"status": str, "reason": str, "errors": [str],
+                  **dict.fromkeys(("correctness", "groundedness", "citation_correctness"), float)},
+    },
+    "verification": {"unavailable": bool, "reason": str, "grounded": bool, "score": float,
+                     "unsupported_claims": [str], "errors": [str]},
+    "latency_ms": dict.fromkeys(("router_ms", "retrieval_ms", "rerank_ms", "generation_ms",
+                                 "verification_ms", "judge_ms", "total_ms"), float),
+    "corpus_drift": {"present": bool, "missing_sources": [str]},
+    "unanswerable_result": {"passed": bool, "insufficient_evidence": bool},
+}
+
+_EVALUATION_PIPELINE_FIELDS = {
+    "retrieval": {**_EVALUATION_QUESTION_FIELDS["metrics"]["retrieval"], "answerable_count": float},
+    "judge": dict.fromkeys(("correctness_mean", "groundedness_mean", "citation_correctness_mean",
+                            "total", "available", "unavailable"), float),
+    "unanswerable": dict.fromkeys(("count", "correctly_handled", "miscount"), float),
+    "corpus_drift": {"count": float, "questions": [str]},
+    "failed_questions": [str],
+    "generation_failed_questions": [str],
+}
+
+
+def _evaluation_questions(value: Any, label: str, notes: list[str]) -> list[dict[str, Any]] | None:
+    if not isinstance(value, list):
+        notes.append(f"{label}: question details are missing or malformed.")
+        return None
+    records = []
+    for index, record in enumerate(value):
+        if not isinstance(record, dict) or not isinstance(record.get("question_id"), str) or not record["question_id"].strip():
+            notes.append(f"{label}: malformed question record at position {index + 1} was omitted.")
+            continue
+        records.append(_evaluation_fields(record, _EVALUATION_QUESTION_FIELDS))
+    return records
+
+
 def _summarize_run(data: dict[str, Any], path: Path) -> dict[str, Any] | None:
     """Return a small summary of a run_*.json file; None when malformed."""
     try:
@@ -458,22 +516,23 @@ def _summarize_run(data: dict[str, Any], path: Path) -> dict[str, Any] | None:
         aggregates = data.get("aggregates")
         if not isinstance(run, dict) or not isinstance(aggregates, dict):
             return None
-        retrieval = aggregates.get("retrieval") if isinstance(aggregates.get("retrieval"), dict) else None
-        judge = aggregates.get("judge") if isinstance(aggregates.get("judge"), dict) else None
-        unanswerable = aggregates.get("unanswerable") if isinstance(aggregates.get("unanswerable"), dict) else None
-        drift = aggregates.get("corpus_drift") if isinstance(aggregates.get("corpus_drift"), dict) else None
+        pipeline = _evaluation_fields(aggregates, _EVALUATION_PIPELINE_FIELDS)
+        detail_notes: list[str] = []
+        questions = _evaluation_questions(data.get("per_question"), "Latest run", detail_notes)
         return {
             "file": path.name,
-            "timestamp": run.get("timestamp"),
-            "benchmark_name": run.get("benchmark_name"),
-            "benchmark_version": run.get("benchmark_version"),
-            "question_count": run.get("question_count"),
-            "api_available": run.get("api_available"),
-            "embedding": run.get("embedding"),
-            "retrieval": retrieval,
-            "judge": judge,
-            "unanswerable": unanswerable,
-            "corpus_drift": drift,
+            "timestamp": _evaluation_fields(run.get("timestamp"), str),
+            "benchmark_name": _evaluation_fields(run.get("benchmark_name"), str),
+            "benchmark_version": _evaluation_fields(run.get("benchmark_version"), str),
+            "question_count": _evaluation_fields(run.get("question_count"), float),
+            "api_available": _evaluation_fields(run.get("api_available"), bool),
+            "embedding": _evaluation_fields(run.get("embedding"), {"embedding_provider": str, "dimensions": float}),
+            **{key: pipeline[key] for key in ("retrieval", "judge", "unanswerable", "corpus_drift")},
+            "skip_judge": _evaluation_fields(run.get("skip_judge"), bool),
+            "judge_model": _evaluation_fields(run.get("judge_model"), str),
+            "errors": _evaluation_fields(aggregates.get("errors"), [str]),
+            "per_question": questions,
+            "detail_notes": detail_notes,
         }
     except Exception:
         return None
@@ -490,21 +549,39 @@ def _summarize_comparison(data: dict[str, Any], path: Path) -> dict[str, Any] | 
             return None
         baseline = aggregates.get("baseline") if isinstance(aggregates.get("baseline"), dict) else None
         improved = aggregates.get("improved") if isinstance(aggregates.get("improved"), dict) else None
+        if baseline is not None:
+            baseline = {**baseline, **_evaluation_fields(baseline, _EVALUATION_PIPELINE_FIELDS)}
+        if improved is not None:
+            improved = {**improved, **_evaluation_fields(improved, _EVALUATION_PIPELINE_FIELDS)}
         differences = aggregates.get("differences_improved_minus_baseline")
         if not isinstance(differences, dict):
             differences = None
+        else:
+            differences = {key: _evaluation_fields(value, float) for key, value in differences.items()}
         corpus_check = data.get("corpus_state_check") if isinstance(data.get("corpus_state_check"), dict) else None
-        mismatch = bool(corpus_check.get("mismatch")) if corpus_check else None
+        mismatch = _evaluation_fields(corpus_check.get("mismatch"), bool) if corpus_check else None
+        details = data.get("per_question") if isinstance(data.get("per_question"), dict) else {}
+        detail_notes: list[str] = []
+        questions = {
+            side: _evaluation_questions(details.get(side), f"Comparison {side}", detail_notes)
+            for side in ("baseline", "improved")
+        }
         return {
             "file": path.name,
-            "timestamp": run.get("timestamp"),
-            "benchmark_name": run.get("benchmark_name"),
-            "benchmark_version": run.get("benchmark_version"),
-            "question_count": run.get("question_count"),
+            "timestamp": _evaluation_fields(run.get("timestamp"), str),
+            "benchmark_name": _evaluation_fields(run.get("benchmark_name"), str),
+            "benchmark_version": _evaluation_fields(run.get("benchmark_version"), str),
+            "question_count": _evaluation_fields(run.get("question_count"), float),
             "baseline": baseline,
             "improved": improved,
             "differences_improved_minus_baseline": differences,
             "corpus_mismatch": mismatch,
+            "corpus_warning": _evaluation_fields(corpus_check.get("warning"), str) if corpus_check else None,
+            "api_available": _evaluation_fields(run.get("api_available"), bool),
+            "embedding": _evaluation_fields(run.get("embedding"), {"embedding_provider": str, "dimensions": float}),
+            "errors": _evaluation_fields(aggregates.get("errors"), [str]),
+            "per_question": questions,
+            "detail_notes": detail_notes,
         }
     except Exception:
         return None
@@ -533,11 +610,15 @@ async def evaluation_summary():
     elif not isinstance(raw_benchmark, dict) or not isinstance(raw_benchmark.get("questions"), list):
         notes.append("Benchmark file is malformed; ignoring it.")
     else:
+        categories = raw_benchmark.get("counts_by_category")
         benchmark = {
-            "name": raw_benchmark.get("name"),
-            "version": raw_benchmark.get("version"),
+            "name": _evaluation_fields(raw_benchmark.get("name"), str),
+            "version": _evaluation_fields(raw_benchmark.get("version"), str),
             "question_count": len(raw_benchmark["questions"]),
-            "counts_by_category": raw_benchmark.get("counts_by_category"),
+            "counts_by_category": {
+                key: value if type(value) is int and value >= 0 else None
+                for key, value in categories.items()
+            } if isinstance(categories, dict) else None,
         }
 
     latest_run: dict[str, Any] | None = None

@@ -22,7 +22,7 @@ import { formatBytes, formatScore, scorePct } from "./lib/format";
 import { sampleText } from "./lib/constants";
 import { modalityIcon } from "./lib/modalityIcon";
 import { AnswerContent } from "./components/AnswerContent";
-import { EvaluationPanel } from "./components/EvaluationPanel";
+import { EvaluationPage } from "./components/EvaluationPage";
 import { PipelinePanel } from "./components/PipelinePanel";
 import { SourceRow } from "./components/SourceRow";
 import type { AskResponse, Latencies, Match, RackSource, SpaceSnapshot, VerificationState } from "./types";
@@ -338,6 +338,8 @@ export default function App() {
             type="button"
             role="tab"
             aria-selected={activeView === "evaluation"}
+            id="evaluation-tab"
+            aria-controls="evaluation-page"
             className={activeView === "evaluation" ? "active" : ""}
             onClick={() => setActiveView("evaluation")}
           >
@@ -352,7 +354,9 @@ export default function App() {
         </div>
       </header>
 
-      <section className="workspace">
+      <EvaluationPage active={activeView === "evaluation"} />
+
+      <section className="workspace" hidden={activeView === "evaluation"}>
         <aside className="left-rail" ref={railRef}>
           <section
             className="panel source-list"
@@ -617,7 +621,6 @@ export default function App() {
             </div>
           </section>
 
-          <EvaluationPanel />
         </aside>
       </section>
     </main>
