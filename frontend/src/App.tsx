@@ -25,6 +25,7 @@ import { AnswerContent } from "./components/AnswerContent";
 import { EvaluationPage } from "./components/EvaluationPage";
 import { PipelinePanel } from "./components/PipelinePanel";
 import { SourceRow } from "./components/SourceRow";
+import { SourcesPage } from "./components/SourcesPage";
 import type { AskResponse, Latencies, Match, RackSource, SpaceSnapshot, VerificationState } from "./types";
 
 export default function App() {
@@ -37,6 +38,7 @@ export default function App() {
   const [notes, setNotes] = useState("Uploaded multimodal source for the agentic RAG workspace.");
   const [question, setQuestion] = useState("How does Gemini Embedding 2 help agentic RAG across modalities?");
   const [answer, setAnswer] = useState("");
+  const [attribution, setAttribution] = useState<AskResponse | null>(null);
   const [matches, setMatches] = useState<Match[]>([]);
   const [trace, setTrace] = useState<AskResponse["trace"]>([]);
   const [strategy, setStrategy] = useState<string | null>(null);
@@ -246,6 +248,7 @@ export default function App() {
     setQaError("");
     setQaStatus("Retrieving evidence and asking the ADK coordinator...");
     setAnswer("");
+    setAttribution(null);
     try {
       const res = await fetch(`${API}/ask`, {
         method: "POST",
@@ -255,6 +258,7 @@ export default function App() {
       const data: AskResponse = await res.json();
       if (!res.ok) throw new Error((data as unknown as { detail?: string }).detail || "Question failed.");
       setAnswer(data.answer);
+      setAttribution({ ...data, query: data.query ?? question });
       setMatches(data.matches ?? []);
       setTrace(data.trace ?? []);
       setStrategy(typeof data.strategy === "string" ? data.strategy : null);
@@ -329,6 +333,8 @@ export default function App() {
             type="button"
             role="tab"
             aria-selected={activeView === "sources"}
+            id="sources-tab"
+            aria-controls="sources-page"
             className={activeView === "sources" ? "active" : ""}
             onClick={() => setActiveView("sources")}
           >
@@ -355,8 +361,10 @@ export default function App() {
       </header>
 
       <EvaluationPage active={activeView === "evaluation"} />
+      <SourcesPage active={activeView === "sources"} response={attribution}
+        sources={space?.sources ?? null} isAsking={isAsking} error={qaError} />
 
-      <section className="workspace" hidden={activeView === "evaluation"}>
+      <section className="workspace" hidden={activeView !== "workspace"}>
         <aside className="left-rail" ref={railRef}>
           <section
             className="panel source-list"

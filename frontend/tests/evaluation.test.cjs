@@ -210,7 +210,8 @@ test('Evaluation navigation hides workspace and preserves Q&A and source selecti
   assert(!h.nodes().some(node => node.type.name === 'EvaluationPanel'));
   for (const name of ['Workspace', 'Sources']) {
     nav(name).props.onClick(); h.render();
-    assert.equal(h.nodes().find(node => node.props?.className === 'workspace').props.hidden, false);
+    assert.equal(h.nodes().find(node => node.props?.className === 'workspace').props.hidden, name !== 'Workspace');
+    assert.equal(h.nodes().find(node => node.type.name === 'SourcesPage').props.active, name === 'Sources');
     assert.equal(byLabel('Question').props.value, 'Preserved question');
     assert.equal(source().props.isSelected, false);
     assert.equal(h.nodes().find(node => node.type.name === 'AnswerContent').props.answer, 'Preserved answer');

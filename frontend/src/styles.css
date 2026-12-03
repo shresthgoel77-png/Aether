@@ -970,13 +970,70 @@ textarea:focus {
   display: none;
 }
 
-.evaluation-page {
+.evaluation-page,
+.sources-page {
   flex: 1 1 0;
   min-height: 0;
   overflow-y: auto;
   width: 100%;
   padding: 28px max(24px, calc((100% - 1440px) / 2)) 48px;
   scrollbar-color: var(--hairline-strong) transparent;
+}
+
+.sources-page[hidden] { display: none; }
+.sources-page-heading { margin-bottom: 20px; }
+.sources-page-heading h2 { margin: 6px 0 8px; font-size: 30px; font-weight: 500; }
+.sources-page .evaluation-eyebrow,
+.sources-section h3 { display: flex; align-items: center; gap: 8px; }
+.sources-page p { color: var(--body); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.sources-section { padding: 24px; margin-bottom: 20px; min-width: 0; }
+.sources-section h3 { font-size: 19px; font-weight: 500; margin-bottom: 10px; }
+.sources-section h4 { font-size: 14px; font-weight: 500; margin: 12px 0 8px; overflow-wrap: anywhere; }
+.sources-section p + p { margin-top: 6px; }
+.sources-answer .answer-content { margin-top: 14px; }
+.sources-counts { display: flex; flex-wrap: wrap; gap: 8px 24px; margin: 18px 0; color: var(--read); font-size: 13px; }
+.sources-notice { padding: 12px; margin-top: 12px; border: 1px solid var(--hairline-strong); border-radius: 6px; background: var(--canvas-soft); }
+.sources-utilization { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr)); gap: 14px; margin-top: 20px; }
+.sources-utilization article { border: 1px solid var(--hairline); border-radius: 8px; padding: 18px; min-width: 0; }
+.source-utilization-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.source-utilization-heading h4 { margin-top: 0; }
+.source-utilization-heading strong { color: var(--read); font-size: 20px; font-weight: 500; }
+.source-badge { display: inline-block; padding: 3px 8px; border-radius: 6px; border: 1px solid var(--hairline); color: var(--body); font-size: 11px; line-height: 1.5; }
+.source-badge.supplied { color: var(--grep); border-color: var(--success); }
+.source-badge.unverified { color: var(--error); }
+.source-badge.external { color: var(--edit); border-color: var(--edit); }
+.source-share-track { height: 5px; background: var(--surface-strong); border-radius: 4px; overflow: hidden; margin-top: 10px; }
+.source-share-track > div { height: 100%; background: var(--primary); }
+.source-document { margin-top: 20px; }
+.source-evidence { border: 1px solid var(--hairline); border-radius: 8px; margin-top: 8px; scroll-margin-top: 16px; }
+.source-evidence:target { border-color: var(--primary); }
+.source-evidence summary { padding: 14px; }
+.source-evidence summary > span { margin-right: 12px; overflow-wrap: anywhere; }
+.source-evidence-id { font-family: ui-monospace, monospace; color: var(--read); font-size: 12px; overflow-wrap: anywhere; }
+.source-evidence-body { padding: 16px; border-top: 1px solid var(--hairline-soft); }
+.sources-page summary { cursor: pointer; font-size: 13px; line-height: 1.6; color: var(--body); }
+.sources-page summary:focus-visible,
+.sources-page a:focus-visible { outline: 2px solid var(--primary); outline-offset: 3px; }
+.sources-page blockquote { margin: 10px 0; border-left: 2px solid var(--hairline-strong); padding: 8px 14px; color: var(--body); font-size: 13px; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
+.sources-method { margin-top: 14px; }
+.sources-method p { margin-top: 8px; }
+.source-scores { display: flex; flex-wrap: wrap; gap: 16px 32px; font-size: 12px; }
+.source-scores dt { color: var(--muted); }
+.source-scores dd { margin: 5px 0 0; font-family: ui-monospace, monospace; }
+.source-claims { margin: 16px 0 0; padding-left: 24px; }
+.source-claims > li { padding: 16px 8px; border-bottom: 1px solid var(--hairline-soft); }
+.source-claims > li > p { margin: 10px 0; }
+.source-claim-passages a { display: inline-block; color: var(--read); margin-top: 12px; overflow-wrap: anywhere; font-size: 13px; }
+.sources-external { border-style: dashed; }
+.sources-external > p { margin-top: 10px; }
+
+@media (max-width: 980px) {
+  .sources-page { flex: 1 0 auto; overflow: visible; }
+}
+@media (max-width: 720px) {
+  .sources-page { padding: 20px 12px 32px; }
+  .sources-section { padding: 18px; }
+  .sources-page-heading h2 { font-size: 26px; }
 }
 
 .evaluation-page-heading,
@@ -1269,6 +1326,7 @@ textarea:focus {
   }
 
   .topbar {
+    flex: 0 0 auto;
     min-height: 72px;
     align-items: flex-start;
     flex-direction: column;

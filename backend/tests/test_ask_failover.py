@@ -31,6 +31,7 @@ TRACE_AGENTS = [
     "answer_synthesizer", "grounding_verifier",
 ]
 RESPONSE_FIELDS = {
+    "generation_evidence",
     "answer", "query", "matches", "candidates", "candidate_count", "reranked",
     "rerank_fallback", "rerank_reason", "strategy", "router_reason", "subqueries",
     "router_fell_back", "insufficient_evidence", "query_point", "trace", "space",
@@ -252,6 +253,7 @@ def assert_contract(api, response, *, fallback, unavailable=False):
         {"citation": item["id"], "source": item["title"], "modality": item["modality"],
          "similarity": item["similarity"], "evidence": item["text"]} for item in selected
     ]}
+    assert data["generation_evidence"] == expected_packet["matches"]
     for question, packet, insufficient in api.primary_calls:
         if question == data["query"]:
             assert packet == expected_packet

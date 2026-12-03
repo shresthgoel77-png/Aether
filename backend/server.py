@@ -952,6 +952,9 @@ async def ask(req: AskRequest):
         "answer": answer,
         "query": req.question,
         "matches": matches,
+        # Exact packet handed to answer synthesis (also available to ADK tools).
+        # Keep separate from matches: insufficient retrieval is never supplied.
+        "generation_evidence": retrieval_payload["matches"],
         "candidates": [
             {
                 "id": item.get("id", ""),

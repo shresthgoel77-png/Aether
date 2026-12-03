@@ -50,6 +50,65 @@ question
 
 The important implementation detail is that `/ask` performs retrieval (plus reranking) once and passes that same final evidence into the ADK answer flow. The answer and the citation panel are therefore based on the same ranked evidence. For MULTI_HOP, each subquery is retrieved independently and merged (dedup by chunk id, keeping the highest similarity) before reranking.
 
+## Sources and answer attribution (Phase C)
+
+The **Sources** navbar tab is a dedicated page for the current completed answer.
+Workspace, Sources, and Evaluation remain mounted while switching tabs, so the
+question draft, answer, source selection, retrieval results, and evaluation state
+are retained. Starting a new question clears the previous attribution snapshot;
+changing the question draft does not relabel the completed answer. Deleted sources
+are marked as no longer indexed while their answer-specific evidence is retained
+in memory. This is a current-answer view, not persistent answer history.
+
+`POST /ask` adds **`generation_evidence`** without removing existing fields. It is
+the exact `retrieval_payload["matches"]` handed to `_generate_answer`, with
+`citation`, `source`, `modality`, `similarity`, `evidence`, and optional PDF
+`metadata.page_number`. These citation IDs match the IDs in `matches` and the
+verifier's `claims[].evidence_ids`. `matches` still contains the final retrieved /
+reranked chunks, with full text, source ID, relevance, reason, and metadata.
+When retrieval is insufficient, `matches` can be nonempty but
+`generation_evidence` is **empty**. The page labels those chunks **Retrieval only**.
+Older backends that omit the new field show generation evidence as unknown.
+No extra retrieval, embedding, database writes, or evaluation calls are needed.
+
+**Retrieval evidence share** is calculated across the complete final `matches`
+set. For each chunk, use finite reranker relevance in [0, 1]; otherwise use finite
+retrieval cosine similarity in [-1, 1], clamped at zero. A relevance of zero stays
+zero. For document D: `share(D) = 100 * sum(weights in D) / sum(all weights)`.
+If any weight is unavailable or the total is zero, all percentages are unavailable;
+chunk counts never replace missing scores. Shares are rounded to one decimal.
+Relevance and similarity are different signals: their normalized weights are a
+retrieval proxy, not calibrated probabilities or causal contribution to answer text.
+This measure also applies to withheld retrieval, explicitly labeled as such.
+
+Claim support comes only from existing verifier records and is presented as a
+heuristic. Supported claim IDs must resolve against `generation_evidence` before
+passages or navigation links are shown. Unsupported claims and unavailable
+verification are explicit. There is no invented sentence-to-source mapping.
+The packet records what synthesis was supplied, not proof that a provider consumed
+or used every passage; existing provider adapters may sanitize text.
+External web sources have a separate, explicitly unimplemented category. URLs
+ingested into the index remain indexed documents. Phase D is not implemented.
+
+Offline checks (Windows; use a fresh `--basetemp` path for each run):
+
+```powershell
+cd backend
+$env:GOOGLE_API_KEY=''
+$env:GROQ_API_KEY=''
+$env:GROQ_FAILOVER_ENABLED='false'
+.\.venv\Scripts\python.exe -m pytest tests -q -p no:cacheprovider --basetemp=.venv/phasec-backend-check
+.\.venv\Scripts\python.exe -m pytest ../evaluation/tests -q -p no:cacheprovider --basetemp=.venv/phasec-evaluation-check
+cd ../frontend
+node --test tests/*.test.cjs
+.\node_modules\.bin\tsc.cmd -b
+npm.cmd run build
+```
+
+The focused backend tests use real disposable Chroma collections and substitute
+only provider calls. Frontend tests use the existing Node/TypeScript/React test
+approach without adding dependencies.
+
 ## Project Structure
 
 ```text

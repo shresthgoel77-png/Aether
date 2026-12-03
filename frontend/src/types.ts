@@ -41,7 +41,18 @@ export type Match = {
   similarity?: number;
   relevance?: number | null;
   reason?: string | null;
+  metadata?: Record<string, unknown>;
   projection: { x: number; y: number; z: number };
+};
+
+// The serialized packet passed to answer synthesis, not inferred from matches.
+export type GenerationEvidence = {
+  citation: string;
+  source: string;
+  modality: Modality;
+  similarity?: number | null;
+  evidence: string;
+  metadata?: Record<string, unknown>;
 };
 
 export type Latencies = {
@@ -73,6 +84,7 @@ export type AskResponse = {
   answer: string;
   query?: string;
   matches: Match[];
+  generation_evidence?: GenerationEvidence[];
   candidates?: CandidateScore[];
   candidate_count?: number;
   reranked?: boolean;
