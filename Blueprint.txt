@@ -1,0 +1,283 @@
+Aether – Architecture Analysis & Advanced RAG Feature Implementation
+1. Project Context & Objective
+
+I want to evolve Aether into my flagship AI engineering and RAG project, which will serve as a major portfolio project for my resume and job applications.
+
+Since RAG is already a widely adopted technology, I want Aether to stand out through advanced retrieval capabilities, multimodal functionality, reliable evaluation mechanisms, transparent source attribution, and strong engineering architecture.
+
+The objective is to build a fully functional, reliable, production-quality AI application — not a prototype, proof of concept, or superficial portfolio demo.
+
+Before making any changes, thoroughly inspect the existing GitHub repository and understand the entire codebase, including its architecture, frontend, backend, APIs, database, retrieval pipeline, AI integrations, evaluation mechanisms, and existing workflows.
+
+Do not make assumptions about the implementation. Base all recommendations on the actual repository.
+
+2. Required Feature Enhancements
+A. Selective Source Retrieval
+
+Currently, the indexed sources section primarily provides a deletion option.
+
+Extend it to support user-controlled source selection during question answering.
+
+Requirements:
+
+Display all indexed sources in the sidebar.
+Allow users to individually select or deselect sources.
+Allow users to specify exactly which indexed documents should be considered for a particular query.
+Pass selected source IDs to the backend retrieval pipeline.
+Ensure retrieval strictly respects the selected sources.
+Provide an option to restore the default behavior of using all available sources.
+
+Source selection must influence actual backend retrieval, not just the frontend interface.
+
+B. Dedicated Evaluation Page
+
+The existing evaluation panel is displayed on the right side of the main interface.
+
+Move the entire evaluation experience into a dedicated Evaluation page.
+
+Connect the existing Evaluation navbar option to this page.
+Remove the evaluation panel from the main chat interface.
+Preserve existing evaluation functionality.
+Expand the evaluation system to provide detailed, meaningful insights into answer quality and RAG performance.
+
+Where supported by the architecture, include:
+
+Faithfulness and groundedness.
+Answer relevance.
+Context relevance.
+Retrieval precision and recall.
+Context utilization.
+Hallucination detection.
+Source attribution accuracy.
+Retrieval and generation performance.
+Evaluation scores with detailed explanations.
+
+Clearly distinguish metrics that can genuinely be calculated from those requiring additional implementation or ground-truth datasets.
+
+All evaluation results must come from actual execution data. Do not introduce fabricated scores, placeholder metrics, or simulated evaluation results.
+
+C. Sources and Answer Attribution Page
+
+Implement a dedicated Sources section accessible through the navbar.
+
+Its purpose is to provide transparency into the information used to generate individual answers.
+
+For every response, display:
+
+Indexed-source utilization: Show which indexed documents contributed to the answer and their respective contribution or utilization percentages.
+Retrieved evidence: Display relevant chunks or passages retrieved from each document.
+External-source attribution: Identify websites and information retrieved through web search.
+Source classification: Clearly distinguish indexed documents from external sources.
+Traceability: Allow users to inspect the evidence supporting individual answers.
+
+Important: Define a technically defensible calculation method for source utilization percentages. Do not equate retrieval frequency with actual contribution to an answer. Clearly communicate what each percentage measures.
+
+D. Lightweight Web Search Integration
+
+Introduce an optional external web retrieval mechanism to complement the existing RAG pipeline.
+
+The objective is to improve answers when indexed documents do not contain sufficient information.
+
+Expected workflow:
+
+Receive the user's query.
+Retrieve relevant information from the selected indexed sources.
+Determine whether external information is necessary.
+If needed, perform a lightweight web search using an appropriate search API.
+Retrieve a small number of relevant results rather than conducting an extensive internet search.
+Extract useful information and combine it with indexed context.
+Generate an answer using both sources where appropriate.
+Clearly identify and cite external sources used in the response.
+
+Requirements:
+
+Keep web searches lightweight, relevant, and efficient.
+Avoid unnecessary searches when indexed sources already provide sufficient information.
+Maintain clear separation between internal and external retrieval.
+Never present external information as though it originated from indexed documents.
+Include source URLs and relevant citations.
+Handle search failures gracefully without interrupting the existing RAG workflow.
+E. Image Upload and Multimodal RAG
+
+Extend the existing Attach Resources functionality.
+
+Currently, users can attach links, text, and files. Introduce support for image uploads so users can ask questions about visual content.
+
+Requirements:
+
+Allow image uploads through the existing attachment interface.
+Support appropriate image formats and validate file size and type.
+Extract meaningful visual information using a suitable vision-capable model.
+Make extracted image information available to the retrieval and question-answering pipeline.
+Allow users to ask direct questions about uploaded images.
+Support queries combining images with indexed documents and external sources.
+Maintain references between uploaded images, extracted content, and generated answers.
+
+Evaluate suitable architectural approaches, including vision-based description generation, structured visual extraction, multimodal embeddings, or a hybrid approach.
+
+Choose the implementation based on the existing architecture, retrieval requirements, accuracy, scalability, and cost.
+
+Image uploads must genuinely participate in backend question answering. A frontend-only implementation is not acceptable.
+
+3. Critical Requirement: Preserve Existing Application Functionality
+
+This is a mandatory requirement and takes priority over all new feature implementations.
+
+Aether already has existing features and workflows that are functioning correctly. The objective is to extend the application, not compromise or replace its existing capabilities.
+
+You must thoroughly understand and preserve the existing functionality before introducing changes.
+
+Strict requirements:
+
+Do not break, remove, disable, or unintentionally modify any currently working core feature.
+Preserve the existing document ingestion, processing, indexing, embedding generation, retrieval, and question-answering workflows.
+Preserve existing file, text, and URL attachment functionality.
+Preserve existing chat functionality, conversation handling, and response generation.
+Preserve existing database operations, API contracts, and integrations unless a change is genuinely necessary.
+Maintain compatibility with existing indexed documents and stored data.
+Avoid unnecessary architectural rewrites or migrations.
+Ensure new features integrate with existing functionality rather than operating as disconnected implementations.
+If modifications to existing components are necessary, understand their dependencies and assess potential regressions before changing them.
+
+Regression prevention is mandatory:
+
+Identify and document all existing working features before implementation.
+Establish a baseline of existing functionality and relevant tests.
+Identify dependencies between existing components and proposed changes.
+Implement changes incrementally rather than modifying multiple unrelated systems simultaneously.
+Run existing tests and relevant regression tests after every major implementation phase.
+Add integration tests for interactions between existing and new features.
+Verify that existing workflows continue functioning correctly after implementation.
+Resolve regressions before proceeding to dependent implementation phases.
+
+If a proposed enhancement risks breaking existing functionality, identify the risk and recommend a backward-compatible solution before proceeding.
+
+The final application must retain all existing working capabilities while successfully incorporating the new features.
+
+4. Architectural and Engineering Requirements
+
+All enhancements must integrate properly with the existing application architecture.
+
+Before proposing implementation changes:
+
+Identify the frontend and backend architecture.
+Map the complete question-answering workflow.
+Understand document ingestion, chunking, embeddings, vector storage, retrieval, reranking, generation, and evaluation.
+Identify existing APIs, database models, services, and integrations.
+Determine which existing components can be extended and which require modification.
+Identify architectural limitations, technical debt, and integration risks.
+
+Pay particular attention to:
+
+API contracts and frontend-backend communication.
+Database and metadata changes.
+Source ID management and retrieval filtering.
+Retrieval orchestration across indexed documents, web results, and images.
+Answer-level source attribution.
+Evaluation data persistence and reproducibility.
+Error handling, loading states, and failure recovery.
+File validation, security, and API key management.
+Performance, scalability, and maintainability.
+Testing and backward compatibility.
+
+Prefer extending existing components wherever technically appropriate instead of introducing unnecessary rewrites, duplicate services, or redundant dependencies.
+
+5. Expected Deliverable: Detailed Implementation Roadmap
+
+At this stage, I want a comprehensive technical analysis and implementation plan before modifying the codebase.
+
+Structure your response into these sections:
+
+1. Existing Architecture Analysis
+Explain the actual repository structure.
+Describe the frontend and backend architecture.
+Explain the existing end-to-end RAG workflow.
+Identify relevant files, services, APIs, and dependencies.
+2. Existing Functionality and Regression Risks
+Identify all major currently working features.
+Explain their dependencies and interactions.
+Identify components that must remain untouched or require careful modification.
+Establish how existing functionality will be validated throughout development.
+3. Current Limitations and Architectural Gaps
+Identify what currently exists.
+Explain what is missing or insufficient.
+Identify components requiring modification or extension.
+4. Feature-by-Feature Implementation Plan
+
+For each requested enhancement, explain:
+
+What needs to change.
+How the feature will work end to end.
+Which frontend components and backend services are involved.
+Which existing files need modification.
+Which new files, APIs, database models, or integrations are required.
+How the components communicate.
+Technical challenges and edge cases.
+Potential impact on existing functionality and how to prevent regressions.
+5. Updated System Architecture
+
+Explain how all new features integrate into one cohesive architecture.
+
+Describe the updated question-answering pipeline, including:
+
+User-controlled indexed-source selection.
+Indexed document retrieval.
+Conditional web search.
+Image processing and visual information extraction.
+Context aggregation.
+Answer generation.
+Source attribution.
+Evaluation and performance tracking.
+6. Implementation Phases and Execution Order
+
+Divide the work into logical, prioritized development phases.
+
+For each phase, specify:
+
+Implementation tasks.
+Dependencies.
+Expected outcomes.
+Existing components affected.
+Regression risks.
+Testing and validation requirements.
+Acceptance criteria.
+
+Prioritize foundational architectural changes before dependent features.
+
+7. Testing and Production Readiness
+
+Explain how to verify that every feature genuinely works.
+
+Include:
+
+Existing functionality regression tests.
+Document ingestion and retrieval tests.
+Source-selection filtering tests.
+Web retrieval and citation tests.
+Image upload and multimodal question-answering tests.
+Evaluation accuracy and reproducibility tests.
+API and database integration tests.
+Failure handling and recovery.
+End-to-end application testing.
+
+Define clear acceptance criteria for considering each feature complete.
+
+6. Final Instructions
+Thoroughly inspect the actual GitHub repository before recommending changes.
+Do not provide generic RAG implementation advice disconnected from the existing codebase.
+Do not assume that a feature exists simply because its UI is visible.
+Never invent file names, APIs, database models, or existing capabilities.
+Clearly distinguish existing functionality from proposed functionality.
+Explain technical decisions and justify important architectural choices.
+Avoid unnecessary complexity, redundant services, and overengineering.
+Prioritize correctness, maintainability, reliability, and real-world usability.
+Preserve all existing working functionality.
+Do not introduce placeholder features or simulated evaluations.
+Identify missing information or repository limitations explicitly.
+Do not begin modifying the codebase during this initial analysis and planning stage.
+
+Think like a senior AI engineer evolving an existing production application, not someone building a new demo from scratch.
+
+I want a technically accurate, architecture-driven, actionable implementation roadmap explaining exactly how to transform Aether into a sophisticated, reliable, multimodal RAG product without compromising any of its existing capabilities.
+
+The analysis must be technically deep but clearly written, concise, structured, and easy to follow. Every recommendation must be grounded in the actual repository and connected to a practical implementation strategy.
